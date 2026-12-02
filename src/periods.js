@@ -21,5 +21,13 @@ export function settingsForRestore(fromFile, current) {
 export const rateSaveClosedHit = (effectiveFrom, closedMonths) =>
     Object.keys(closedMonths || {}).filter(ym => !effectiveFrom || ym >= String(effectiveFrom).slice(0, 7)).sort();
 
+/** Closed months whose audit a change of the ลงไกล destination map would re-judge: every closed month from the first
+ *  rate set that has ลงไกล rows (rows of class LONG_HAUL_EXTRA) on. No such set → none. */
+export const longHaulMapClosedHit = (versions, closedMonths) => {
+    const starts = (versions || []).filter(v => (v?.standards || []).some(s => s?.cls === 'LONG_HAUL_EXTRA')).map(v => String(v.effectiveFrom || '').slice(0, 7)).sort();
+    if (!starts.length) return [];
+    return Object.keys(closedMonths || {}).filter(ym => !starts[0] || ym >= starts[0]).sort();
+};
+
 /** Parts whose restore would rewrite a closed month (trips, column-L liters, rate sets used by its audit). */
 export const PARTS_LOCKED_BY_CLOSED_MONTHS = ['trips', 'downhillFuel', 'fuelRateStandards'];

@@ -3,7 +3,7 @@
 import firebase from "firebase/compat/app";
 import "firebase/compat/database";
 import { GAS_STATION_KEYS, GAS_STATION_FRIENDLY_NAMES, firebaseConfig } from "./constants.js";
-import { DEFAULT_ORIGIN_EXTRAS, normalizeOriginExtras, normalizeDriverAliases, DEFAULT_DOWN_ON_UPHILL, normalizeDestinationList, buildRateSaveValue } from "./fuelAudit.js";
+import { DEFAULT_ORIGIN_EXTRAS, DEFAULT_LONG_HAUL_MAP, normalizeLongHaulMap, normalizeOriginExtras, normalizeDriverAliases, DEFAULT_DOWN_ON_UPHILL, normalizeDestinationList, buildRateSaveValue } from "./fuelAudit.js";
 import { fmtMonth } from "./thaiDate.js";
 import { closedOf as closedOfIn, settingsForRestore, rateSaveClosedHit, PARTS_LOCKED_BY_CLOSED_MONTHS } from "./periods.js";
 import { round2 } from "./money.js";
@@ -41,7 +41,7 @@ export let appState = {
             // tolerance / carryStart are shared settings (Firebase settings/fuelAudit); the rest is per-screen UI state.
             // originExtras: "extra fill by pickup place" rules — default from the company's old fuel base until saved
             // in settings/fuelAudit.originExtras (user decision 17 Nov 2026).
-            auditState: { status: '', search: '', tolerance: 0, carryStart: '2026-11', showStandards: false, originExtras: DEFAULT_ORIGIN_EXTRAS, showOriginExtras: false, driverAliases: {}, downOnUphill: DEFAULT_DOWN_ON_UPHILL },
+            auditState: { status: '', search: '', tolerance: 0, carryStart: '2026-11', showStandards: false, originExtras: DEFAULT_ORIGIN_EXTRAS, showOriginExtras: false, driverAliases: {}, downOnUphill: DEFAULT_DOWN_ON_UPHILL, longHaulMap: DEFAULT_LONG_HAUL_MAP },
             // Excel trip template start month (settings/tripTemplate.startMonth); '' = not set yet → template import blocked.
             templateStartMonth: '',
             // Column L downhill liters by trip key (downhillFuel/{ym}/{key}), only for the months the audit loaded
@@ -1131,6 +1131,13 @@ export let appState = {
                         const next = normalizeOriginExtras(Object.values(s.originExtras || {}));
                         // Keep the same array when nothing changed, so the audit caches (keyed by this array) stay valid.
                         if (JSON.stringify(next) !== JSON.stringify(appState.auditState.originExtras)) appState.auditState.originExtras = next;
+                    }
+                    // ลงไกล destination map (settings/fuelAudit.longHaulMap): saved list wins (false = none), never saved →
+                    // the default from the real fills (user decision 2 Dec 2026). Same array kept when unchanged (caches).
+                    // Key removed (e.g. settings restored from an older backup) → back to the default in every open tab.
+                    {
+                        const nextLh = s.longHaulMap === undefined ? DEFAULT_LONG_HAUL_MAP : normalizeLongHaulMap(s.longHaulMap);
+                        if (JSON.stringify(nextLh) !== JSON.stringify(appState.auditState.longHaulMap)) appState.auditState.longHaulMap = nextLh;
                     }
                     if (appState.view === 'audit') ui.render();
                 }, onListenerError('settings/fuelAudit'));

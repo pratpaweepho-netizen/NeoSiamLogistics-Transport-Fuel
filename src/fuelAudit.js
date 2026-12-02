@@ -20,6 +20,7 @@ export const AUDIT_CLASSES = {
     'KPP_DROP': 'ถอดหางที่กำแพงเพชร',
     'EMPTY_TRAILER_KPP': 'ลากหางเปล่าไปตัดที่กำแพงเพชร',
     'PICKUP_EXTRA': 'เติมเพิ่มที่จุดรับของ',
+    'LONG_HAUL_EXTRA': 'เติมเพิ่มงานลงไกล',
 };
 // The sheet's written rule "พ่วง ลากหางเปล่า ไปตัดไว้ที่ กำแพง … สิบล้อ + เพิ่ม N ลิตร" (no data row) is kept as one
 // pseudo-row of this class with extraLiters = N.
@@ -115,7 +116,9 @@ export function parseRateSheet(sheets) {
         if (!(rows || []).some(r => (r || []).some(c => clean(c) === TOTAL_UP_HEADER))) {
             const drop = parseTrailerDropSheet(sheet, rows, startRow);
             const pickup = drop.length ? [] : parsePickupSheet(sheet, rows, startRow);
-            if (drop.length) standards.push(...drop); else if (pickup.length) standards.push(...pickup); else skippedSheets.push(sheet);
+            const longHaul = drop.length || pickup.length ? [] : parseLongHaulSheet(sheet, rows, startRow, warnings);
+            if (drop.length) standards.push(...drop); else if (pickup.length) standards.push(...pickup);
+            else if (longHaul.length) standards.push(...longHaul); else skippedSheets.push(sheet);
             continue;
         }
         let cls = null, header = null, lastOrigin = '';
@@ -285,6 +288,7 @@ export function ratesMissingFrom(current, incoming) {
 // import preview so "เชียงใหม่ จิตตมาศ 255 → 265" is seen before saving.
 const rateLabel = (s) => (s.cls === EMPTY_KPP_CLASS ? `กฎ${AUDIT_CLASSES[EMPTY_KPP_CLASS]} +${s.extraLiters} ลิตร`
     : s.cls === 'PICKUP_EXTRA' ? `${AUDIT_CLASSES.PICKUP_EXTRA} ${s.destinationLabel} (${pumpThai(s.pump)})`
+    : s.cls === 'LONG_HAUL_EXTRA' ? `${AUDIT_CLASSES.LONG_HAUL_EXTRA} ${s.destinationLabel} (${pumpThai(s.pump)})`
     : `${AUDIT_CLASSES[s.cls] || s.cls} ${s.origin ? `${s.origin} → ` : ''}${s.destinationLabel || s.destination}${s.variant === 'sino' ? ' (sino)' : ''}`);
 const rateFigures = (s) => {
     const f = {};
@@ -424,6 +428,94 @@ function parsePickupSheet(sheet, rows, startRow) {
     return out;
 }
 
+// Sheet "ลงไกล สมุทรสาคร สงคราม เพชรบุรี" (rate file update 1 Dec 2026): liters a DOWNHILL truck may add at one pump
+// when it delivers beyond Bangkok, by delivery area and truck class —
+//   เติมที่ปั๊ม เอกวิทัศน์ นนทบุรี                                   ← pump title (above the table)
+//   สถานที่ | ระยะทาง | 10w / 6w พ่วง | 18w / 10wพ่วง | หมายเหตุ      ← header
+//   วาไรตี้ฟู้ดส์ บางโทรัด สมุทรสาคร | 100 | 25 | 30 | (baht notes)  ← one row per area
+//   * รถเข้าบ้านไร่ เติมปั๊มไพศาล                                    ← footnote for the rows marked "*"
+// Each data row becomes one rate of class LONG_HAUL_CLASS: { pump, destinationLabel: the area, classLiters }.
+// A column "10w / 6w พ่วง" gives the same liters to 10W and 6W_BOX; "18w / 10wพ่วง" to 18W (a 10-wheeler towing a
+// trailer is judged as พ่วง). Rows marked "*" fill at another pump (footnote) → imported with a flag, never applied.
+// The baht notes (แวะเก็บงานขากลับ / ค่าน้ำมัน / เบี้ยเลี้ยง) are kept as text only — the audit checks liters.
+// Which trip goes with which row is a settings map (trip destinations name customers, the sheet names areas) — see
+// longHaulLimitFor.
+export const LONG_HAUL_CLASS = 'LONG_HAUL_EXTRA';
+const LONG_HAUL_PUMPS = [['เอกวิทัศน์', 'ekawitat_nonthaburi']];
+const LONG_HAUL_TOKEN = [[/^(6|10|18)(w|ล้อ)$/, (m) => ({ 6: '6W', 10: '10W', 18: '18W' })[m[1]]], [/^6(w|ล้อ)พ่วง(ตู้)?$/, () => '6W_BOX'], [/^10(w|ล้อ)พ่วง$/, () => '18W']];
+// "10w / 6w พ่วง" → ['10W','6W_BOX']; a header with any part that is not a known class → null (not guessed).
+const longHaulClassesOf = (label) => {
+    const parts = clean(label).toLowerCase().replace(/\s+/g, '').split('/').filter(Boolean);
+    if (!parts.length) return null;
+    const out = [];
+    for (const p of parts) {
+        const hit = LONG_HAUL_TOKEN.map(([re, f]) => { const m = p.match(re); return m && f(m); }).find(Boolean);
+        if (!hit) return null;
+        out.push(hit);
+    }
+    return out;
+};
+const squash = (s) => clean(s).replace(/\s+/g, '');
+function parseLongHaulSheet(sheet, rows, startRow, warnings = []) {
+    const out = [];
+    let pump = null, titleRow = -1;
+    rows.forEach((r, i) => { if (!pump) (r || []).forEach(x => { const p = LONG_HAUL_PUMPS.find(([frag]) => clean(x).includes(frag)); if (p && !pump) { pump = p[1]; titleRow = i; } }); });
+    if (!pump) return out;
+    // Header: the first row at/after the title with a "สถานที่" cell and at least one class column.
+    let hr = -1, iPlace = -1, cols = [], unknown = [];
+    for (let k = titleRow; k < rows.length && hr < 0; k++) {
+        const r = rows[k] || [];
+        const p = r.findIndex(x => clean(x) === 'สถานที่');
+        if (p < 0) continue;
+        const cs = [], un = [];
+        r.forEach((x, j) => {
+            if (j <= p || !clean(x) || ['ระยะทาง', 'หมายเหตุ'].includes(clean(x))) return;
+            const classes = longHaulClassesOf(x);
+            if (classes) cs.push({ j, classes, label: clean(x) }); else un.push(clean(x));
+        });
+        if (cs.length) { hr = k; iPlace = p; cols = cs; unknown = un; }
+    }
+    if (hr < 0) return out;
+    const header = (rows[hr] || []).map(clean);
+    const iDist = header.indexOf('ระยะทาง'), iNote = header.indexOf('หมายเหตุ');
+    // Footnotes: a row whose place cell starts with "*" and has no liters ("* รถเข้าบ้านไร่ เติมปั๊มไพศาล").
+    const body = [];
+    const footnotes = [];
+    for (let k = hr + 1; k < rows.length; k++) {
+        const r = rows[k] || [];
+        // Another table below is not read with these columns — said in the import preview, never dropped silently.
+        if (r.some(x => clean(x) === 'สถานที่')) { warnings.push(`${sheet} แถว ${startRow + k + 1}: มีตารางที่สองในชีตงานลงไกล — ระบบอ่านแค่ตารางแรก (ตรวจในไฟล์)`); break; }
+        const label = clean(r[iPlace]);
+        const nums = cols.map(c => r[c.j]);
+        if (!label) continue;
+        if (label.startsWith('*') && nums.every(v => clean(v) === '')) { footnotes.push(label); continue; }
+        body.push({ k, r, label, nums });
+    }
+    for (const { k, r, label, nums } of body) {
+        const classLiters = {}, flags = [];
+        cols.forEach((col, n) => {
+            const raw = clean(nums[n]);
+            const v = literValue(nums[n]);
+            if (isFinite(v) && v >= 0) {
+                if (!Number.isInteger(v)) flags.push(`${col.label} ${v} ลิตร ไม่เป็นจำนวนเต็ม (สูตรไม่ได้ปัดเศษ?) — ตรวจในไฟล์`);
+                for (const cls of col.classes) classLiters[cls] = v;
+            } else flags.push(raw ? `${col.label} อ่านจำนวนลิตรไม่ออก ("${raw}")` : `${col.label} ไม่มีจำนวนลิตร`);
+        });
+        // "*" anywhere in the row (place, liters, distance or a marker cell) → the footnote's other pump; never applied.
+        const starred = r.some(x => clean(x).includes('*'));
+        if (starred) flags.push(`มีเครื่องหมาย *${footnotes.length ? ` (${footnotes.join(' / ')})` : ''} — ไม่ได้เติมที่${pumpThai(pump)} จึงไม่ใช้ตรวจ`);
+        if (!Object.keys(classLiters).length) flags.push('ไม่มีจำนวนลิตรที่อ่านได้ — แถวนี้ไม่ใช้ตรวจ');
+        if (unknown.length) flags.push(`หัวคอลัมน์ที่อ่านประเภทรถไม่ออก: ${unknown.join(', ')} — ไม่ได้นำเข้า`);
+        out.push({
+            cls: LONG_HAUL_CLASS, origin: '', destination: '', destinationLabel: label, variant: squash(label),
+            pump, classLiters, starred, up: {}, upTotal: 0, down: 0, downVictor: 0,
+            allowanceText: iNote >= 0 ? clean(r[iNote]) : '', allowance: 0, distance: iDist >= 0 ? clean(r[iDist]) : '',
+            sheet, row: startRow + k + 1, flags,
+        });
+    }
+    return out;
+}
+
 const tripNoteText = (trip) => `${clean(trip.jobDetail)} ${clean(trip.notes)} ${clean(trip.queueType)}`;
 const DROP_AT_KPP = /(ตัดลูก|ถอดหาง|ตัดหาง)\s*(ที่)?\s*(กพ|กำแพง)/;
 // "ตัดลูกนว.", "ตัด นว", "ลูกนว.", "ตัวลูกนครสวรรค์", typos "ตักลูกนว." / "นครสรรค์" — trailer left at Nakhon Sawan.
@@ -464,6 +556,21 @@ const TOW_OF = { '10W': '18W', '6W': '6W_BOX' };  // head → towing class
 // match the driver master exactly).
 // Statuses that hold a checked figure (and feed carry-over).
 export const CHECKED = ['ok', 'over', 'under', 'wrong-pump'];
+// A ลงไกล downhill trip whose column L names the uphill queue that already holds the downhill ไพศาล, and whose only fill
+// is at the ลงไกล pump: that fill IS the sheet's extra (63 of 97 such trips Jul–Nov 2026) → judged against the class
+// limit alone (ok / over) instead of "no rule yet, check by hand". Any other pump on the trip keeps the manual check.
+export function markLongHaulOnlyDownhill(r, up) {
+    const { pump, limit, tolerance = 0 } = r.longHaul;
+    const at = Number(r.actual?.[pump]) || 0;
+    const allow = Math.min(at, limit);
+    const diff = r.actualTotal - allow;
+    Object.assign(r, {
+        status: diff > tolerance ? 'over' : 'ok', expected: { [pump]: allow }, expectedTotal: allow, diff,
+        perPump: [{ key: pump, expected: allow, actual: at, diff: at - allow }],
+        flags: [...r.flags.filter(f => !f.startsWith('เติมปั๊มอื่นแทนไพศาล')), `ไพศาลขาล่องบันทึกไว้ที่เที่ยวขาขึ้น ${up.trip.date} (${up.downActual} ลิตร) แล้ว — เที่ยวนี้ตรวจเฉพาะลิตรงานลงไกล`],
+    });
+    return r;
+}
 // A downhill fill at another pump after the uphill trip already holds the downhill ไพศาล fill → manual check.
 export function markExtraDownhill(r, up) {
     Object.assign(r, {
@@ -637,13 +744,95 @@ function originAllowances(trip, actual, ctx, standardUp = {}, cls = '') {
     return out;
 }
 
+// Which downhill destinations go with which row of the ลงไกล sheet (settings/fuelAudit.longHaulMap). Trip destinations
+// name customers ("วาไรตี้(สมุทรสาคร)"), the sheet names areas ("วาไรตี้ฟู้ดส์ บางโทรัด สมุทรสาคร"), so the link is
+// a list the office can edit: place = a word of the sheet row, keywords = words in the trip's destination.
+// Default from the real fills at เอกวิทัศน์, Jul–Nov 2026 (330 downhill trips, user decision 2 Dec 2026):
+// มหาชัย/กระทุ่มแบน/วีอาร์ฟู้ด 15/20 · วาไรตี้ 30 · ไทยแทน & วีอาร์(ราชบุรี) 40 · สุชาวดี 50 · กุยบุรี 160 all match the
+// sheet (วีอาร์(ราชบุรี) by its own name, not the whole province — a loose match is never applied); ฐิตินันท์(สมุทรสาคร) is filled 30 (26 trips) where the sheet's สมุทรสาคร row says 20 → the user chose the
+// practice (วาไรตี้ row, with a note); น้ำปลาหอยหลอด → the ราชาชูรส row (assumed, 18W 30 seen). "ฉั่วฮะเส็ง" is NOT a
+// keyword: น้ำพริกฉั่วฮะเส็ง / ฉั่วฮะเส็ง(สาย5) are other places (129 downhill trips, never filled at เอกวิทัศน์).
+export const DEFAULT_LONG_HAUL_MAP = [
+    { place: 'กระทุ่มแบน', keywords: ['กระทุ่มแบน', 'มหาชัย', 'วีอาร์ฟู้ด'], note: '' },
+    { place: 'วาไรตี้', keywords: ['วาไรตี้'], note: '' },
+    { place: 'วาไรตี้', keywords: ['ฐิตินัน'], note: 'ตามที่เติมจริง (ชีตเขียนสมุทรสาคร 20) — ผู้ใช้เลือก 2 ธ.ค. 69' },
+    { place: 'ราชาชูรส', keywords: ['ราชาชูรส', 'หอยหลอด'], note: '' },
+    { place: 'ไทยแทน', keywords: ['ไทยแทน', 'วีอาร์(ราชบุรี)', 'วีอาร์2(ราชบุรี)'], note: '' },
+    { place: 'อัมพวา', keywords: ['อัมพวา', 'สุชาวดี'], note: '' },
+    { place: 'หนองหญ้าปล้อง', keywords: ['หนองหญ้าปล้อง'], note: '' },
+    { place: 'กุยบุรี', keywords: ['กุยบุรี'], note: '' },
+];
+export function normalizeLongHaulMap(list) {
+    if (list === false || list == null) return [];
+    const arr = Array.isArray(list) ? list : typeof list === 'object' ? Object.values(list) : [];
+    return arr.map(e => ({ place: clean(e?.place), keywords: words(e?.keywords), note: clean(e?.note) }))
+        .filter(e => squash(e.place) && e.keywords.some(k => squash(k)));
+}
+// Editor text: one line per entry "แถวในชีต = คำในปลายทาง, คำ … # หมายเหตุ".
+export const longHaulMapText = (map) => (map || []).map(e => `${e.place} = ${e.keywords.join(', ')}${e.note ? ` # ${e.note}` : ''}`).join('\n');
+// Returns { map, errors[] } — a line without "=" or without words on either side is reported, never half-read.
+export function parseLongHaulMapText(text) {
+    const map = [], errors = [];
+    String(text || '').split(/\r?\n/).forEach((line, i) => {
+        const raw = line.trim();
+        if (!raw) return;
+        const hash = raw.indexOf('#');
+        const body = hash >= 0 ? raw.slice(0, hash) : raw;
+        const note = hash >= 0 ? raw.slice(hash + 1).trim() : '';
+        const eq = body.indexOf('=');
+        const e = eq < 0 ? null : normalizeLongHaulMap([{ place: body.slice(0, eq), keywords: body.slice(eq + 1), note }])[0];
+        if (e) map.push(e); else errors.push(`บรรทัด ${i + 1}: "${raw}" — ต้องเขียนแบบ แถวในชีต = คำในปลายทาง`);
+    });
+    return { map, errors };
+}
+// The ลงไกล allowance for a downhill trip: { pump, limit, row, entry, text } or null when the rate set in force has no
+// usable ลงไกล row (sets before 1 Dec 2026 — untouched) or the destination is in no map entry (then { unmapped }).
+// Several entries matching with different liters/pumps for this class, an entry whose place names no row (or more
+// than one), an unknown truck class or a class the sheet does not list → limit 0 with the reason (never guessed).
+export function longHaulLimitFor(destination, cls, ctx) {
+    const rows = ctx?.longHaulRows || [];
+    if (!rows.length) return null;
+    const d = squash(destination);
+    const entries = d ? (ctx.longHaulMap || []).filter(e => e.keywords.some(k => squash(k) && d.includes(squash(k)))) : [];
+    if (!entries.length) return { unmapped: true, pumps: [...new Set(rows.map(s => s.pump))] };
+    const resolved = entries.map(e => ({ e, hits: rows.filter(s => squash(s.destinationLabel).includes(squash(e.place))) }));
+    const bad = resolved.find(x => x.hits.length !== 1);
+    const sheetName = rows[0].sheet;
+    const pumpOf = resolved.find(x => x.hits.length === 1)?.hits[0].pump || rows[0].pump;
+    const zero = (text, extra = {}) => ({ pump: pumpOf, limit: 0, text, entry: entries[0], ...extra });
+    if (bad) return zero(bad.hits.length
+        ? `คำว่า "${bad.e.place}" ในรายการจับคู่ตรงกับหลายแถวในชีต "${sheetName}" (แถว ${bad.hits.map(s => s.row).join(', ')}) — แก้รายการจับคู่ให้ชี้แถวเดียว`
+        : `ไม่พบแถว "${bad.e.place}" ในชีต "${sheetName}" ของตารางอัตราที่ใช้กับวันนี้ — แก้รายการจับคู่หรือไฟล์อัตรา`);
+    const valOf = (s) => (cls && s.classLiters && cls in s.classLiters ? Number(s.classLiters[cls]) : null);
+    const picked = resolved.map(x => x.hits[0]);
+    const row = picked[0];
+    // Entries pointing at DIFFERENT rows are ambiguous even when the liters happen to be equal: which area the trip
+    // went to is not established (Codex round 1) → 0 + note.
+    if (picked.some(s => s !== row)) {
+        return zero(`ปลายทางนี้ตรงกับหลายแถวในรายการจับคู่ (${[...new Set(picked.map(s => s.destinationLabel))].join(' / ')}) — แก้รายการจับคู่ให้เหลือแถวเดียว`);
+    }
+    const at = `ปลายทางนี้ = แถว "${row.destinationLabel}" ชีต "${row.sheet}"${entries.find(e => e.note)?.note ? ` (${entries.find(e => e.note).note})` : ''}`;
+    if (!cls) return zero(`${at} แต่ไม่รู้ประเภทรถ (ทะเบียนไม่อยู่ในหน้าทะเบียนรถ) — เติม${pumpThai(row.pump)}นับเป็นปั๊มอื่น`, { row });
+    const v = valOf(row);
+    if (!(v > 0)) return zero(`${at} แต่ชีตไม่มีลิตรของ${AUDIT_CLASSES[cls] || 'รถประเภทนี้'} — เติม${pumpThai(row.pump)}นับเป็นปั๊มอื่น (ถ้าควรได้ ให้ทีมเพิ่มลิตรในชีต)`, { row });
+    return { pump: row.pump, limit: v, row, entry: entries[0], text: `${pumpThai(row.pump)} ได้เพิ่มไม่เกิน ${v} ลิตร (${AUDIT_CLASSES[cls] || cls}) · ${at}` };
+}
+
 export function buildAuditContext(standards, vehicles, opts = {}) {
-    const std = {}, drop = {}, pickupLimits = {};
+    const std = {}, drop = {}, pickupLimits = {}, longHaulRows = [];
     let emptyKpp = null;
     for (const s of standards || []) {
         // Pickup rows by pump; a row with no liters at all or no readable place is never used.
         if (s.cls === PICKUP_CLASS) {
             if (s.pump && !s.duplicateOf && pickupPlace(s.destinationLabel) && Object.keys(s.classLiters || {}).length) (pickupLimits[s.pump] ||= []).push(s);
+            continue;
+        }
+        // ลงไกล rows: a row marked "*" (filled at another pump), without a pump, place or liters is never used.
+        if (s.cls === LONG_HAUL_CLASS) {
+            // The same area twice with DIFFERENT figures is kept twice, so a trip mapped to it gets "หลายแถว" → 0 + note
+            // (never the first row picked for the checker); an exact repeat is used once. (Codex round 1, 2 Dec 2026)
+            const contradicts = (s.flags || []).some(f => f.startsWith('ขัดกับแถว'));
+            if (s.pump && s.pump !== PAISAN && (!s.duplicateOf || contradicts) && !s.starred && squash(s.destinationLabel) && Object.keys(s.classLiters || {}).length) longHaulRows.push(s);
             continue;
         }
         if (s.cls === DROP_CLASS) { if (s.destination && !s.duplicateOf) drop[s.destination] = s; continue; }
@@ -671,7 +860,7 @@ export function buildAuditContext(standards, vehicles, opts = {}) {
         const victorRows = rows.filter(s => s.downVictor && s.downVictor !== s.down);
         downDefault[cls] = { down, downVictor: victorRows.length ? modeOf(victorRows, 'downVictor') : down };
     }
-    return { std, drop, emptyKpp, pickupLimits, vehFull, vehHead, destinations, downDefault, originExtras: normalizeOriginExtras(opts.originExtras),
+    return { std, drop, emptyKpp, pickupLimits, longHaulRows, longHaulMap: normalizeLongHaulMap(opts.longHaulMap === undefined ? DEFAULT_LONG_HAUL_MAP : opts.longHaulMap), vehFull, vehHead, destinations, downDefault, originExtras: normalizeOriginExtras(opts.originExtras),
         downOnUphill: new Set(normalizeDestinationList(opts.downOnUphill === undefined ? DEFAULT_DOWN_ON_UPHILL : opts.downOnUphill)) };
 }
 
@@ -710,12 +899,26 @@ function auditDownhillTrip(trip, ctx, tolerance, actual, actualTotal, vc, baht, 
     if (!def) return { ...base, status: 'no-rate', reason: `ไม่มีอัตราขาล่องของ ${AUDIT_CLASSES[vc.cls]}`, diff: 0, expected: {}, expectedTotal: 0 };
     const down = vc.model === 'victor' ? def.downVictor : def.down;
     const expected = { [PAISAN]: down };
+    // ลงไกล (rate sets with that sheet, from 1 Dec 2026): what was filled at the sheet's pump counts as expected up to the
+    // class limit — an ALLOWANCE (not filling it is not "under"; above the limit is "over").
+    const lh = longHaulLimitFor(trip.destination, vc.cls, ctx);
+    let longHaul = null;
+    if (lh && !lh.unmapped) {
+        const at = Number(actual[lh.pump]) || 0;
+        const allow = Math.min(at, lh.limit);
+        if (allow > 0) expected[lh.pump] = allow;
+        if (at > 0) base.flags.push(`งานลงไกล: ${lh.text} (นับ ${allow})`);
+        longHaul = { pump: lh.pump, limit: lh.limit, allow, tolerance };
+    } else if (lh?.unmapped && lh.pumps.some(p => Number(actual[p]) > 0)) {
+        base.flags.push(`ปลายทาง "${clean(trip.destination)}" ไม่อยู่ในรายการจับคู่งานลงไกล — ถ้าเป็นงานลงไกล ให้เพิ่มคำของปลายทางนี้ในการตั้งค่า "จับคู่ปลายทางงานลงไกล"`);
+    }
+    const expectedTotal = Object.values(expected).reduce((a, b) => a + b, 0);
     const perPump = [...new Set([PAISAN, ...Object.keys(actual)])].map(k => ({ key: k, expected: expected[k] || 0, actual: Number(actual[k]) || 0 })).map(p => ({ ...p, diff: p.actual - p.expected }));
     const off = perPump.filter(p => !p.expected && p.actual);
     if (off.length) base.flags.push(`เติมปั๊มอื่นแทนไพศาล: ${off.map(p => `${pumpThai(p.key)} ${p.actual} ลิตร`).join(', ')}`);
-    const diff = actualTotal - down;
+    const diff = actualTotal - expectedTotal;
     const status = diff > tolerance ? 'over' : diff < -tolerance ? 'under' : perPump.some(p => Math.abs(p.diff) > tolerance) ? 'wrong-pump' : 'ok';
-    return { ...base, status, expected, expectedTotal: down, perPump, diff, down };
+    return { ...base, status, expected, expectedTotal, perPump, diff, down, ...(longHaul ? { longHaul } : {}) };
 }
 
 // Audit one trip. Returns null when the trip is out of scope (partner truck, no fuel at all).

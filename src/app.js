@@ -11,7 +11,7 @@ import { ICONS, GAS_STATION_FRIENDLY_NAMES, ROUTE_STATION_COLUMNS } from "./cons
 import { parseFuelBaseRows } from "./importer.js";
 import { detectSheetType, parseUphillQueue, parseDownhillQueue, parsePartnerQueue, parseDailyRows } from "./importerTrips.js";
 import { parseDrivers, parseRateTable, parseVehicles } from "./importerMasters.js";
-import { parseRateSheet, buildAuditContext, auditTrip, applyCarry, flagDoubleDownhill, AUDIT_CLASSES, AUDIT_STATUS, DOWN_STATUS, normalizeOriginExtras, parseDriverAliasSheet, applyDriverAlias, suggestFill, normalizeDestinationList, ratesMissingFrom, makeRateContexts, rateDiff } from "./fuelAudit.js";
+import { parseRateSheet, buildAuditContext, auditTrip, applyCarry, flagDoubleDownhill, AUDIT_CLASSES, AUDIT_STATUS, DOWN_STATUS, normalizeOriginExtras, parseDriverAliasSheet, applyDriverAlias, suggestFill, normalizeDestinationList, ratesMissingFrom, makeRateContexts, rateDiff, longHaulMapText, parseLongHaulMapText } from "./fuelAudit.js";
 import { calcTripMoney, describeTripMoney, moneySaveProblem, storedAdvance, MONEY_MSG } from "./tripMoney.js";
 import { isUphillPayProposal, parseUphillPayProposal, planUphillPay, applyPayToTrip, makeSameDriver, PAY_FIELDS, PAY_FIELD_LABELS } from "./uphillPay.js";
 import { COLL_STATUS, downhillTripKeys, planDownhillFuel, withDownhillFuel, reconcileColumnL, createAllIfAbsent } from "./downhillFuel.js";
@@ -21,6 +21,7 @@ import { downloadBlob, downloadJson } from "./download.js";
 import { buildStyledWorkbook, XLSX_MIME } from "./excelStyle.js";
 import { STATUS_EXPLAIN, DOWN_EXPLAIN, FLAG_EXPLAIN, explainFlag, explainOneLine, todoForRow } from "./flagExplain.js";
 import { round2, sumMoney, roundFields } from "./money.js";
+import { longHaulMapClosedHit } from "./periods.js";
 import { buildBackup, readBackup, planRestore, countAll, NODE_LABELS, fileToText, emptyPartsOverData } from "./backup.js";
 import { startThaiDateInputs } from "./dateInputs.js";
 import { TEMPLATE_SHEET, buildTemplateLists, generateTemplate, findTemplateHeader, parseTemplateRows, planTemplateSave, saveTemplateTrips } from "./tripTemplate.js";
@@ -529,6 +530,8 @@ const formatZeroAsEmpty = (value) => {
         const pickupText = (s) => `${pumpName(s.pump)} ได้เพิ่มไม่เกิน ${Object.entries(s.classLiters || {}).map(([c, v]) => `${AUDIT_CLASSES[c] || c} ${Number(v).toLocaleString()}`).join(' / ') || '-'} ลิตร`;
         const fmtRateUp = (s) => s.cls === 'PICKUP_EXTRA'
             ? `${esc(pickupText(s))} <span class="text-xs text-gray-400">(จุดรับของตามกฎ "เติมเพิ่มตามต้นทาง")</span>`
+            : s.cls === 'LONG_HAUL_EXTRA'
+            ? `${esc(pickupText(s))} <span class="text-xs text-gray-400">(ขาล่อง · ${s.starred ? 'แถวมี * ไม่ใช้ตรวจ' : 'ปลายทางตามการตั้งค่า "จับคู่ปลายทางงานลงไกล"'})</span>`
             : s.extraLiters
             ? `อัตราสิบล้อ + เพิ่มไม่เกิน ${Number(s.extraLiters)} ลิตร <span class="text-xs text-gray-400">(${esc(s.ruleText)})</span>`
             : s.parts?.length
@@ -1196,7 +1199,7 @@ const formatZeroAsEmpty = (value) => {
                 return;
             }
             importParsedTemplate = { ...res, fileName };
-            preview.innerHTML = renderTemplatePreview(res, makeRateContexts(rateVersions(), appState.vehicles, { originExtras: appState.auditState.originExtras }));
+            preview.innerHTML = renderTemplatePreview(res, makeRateContexts(rateVersions(), appState.vehicles, { originExtras: appState.auditState.originExtras, longHaulMap: appState.auditState.longHaulMap }));
             const nNew = res.rows.filter(p => p.importState === 'new').length;
             const btn = document.getElementById('tpl-save-btn');
             document.querySelectorAll('.tpl-dup-cb').forEach(cb => cb.addEventListener('change', () => {
@@ -2747,6 +2750,7 @@ const formatZeroAsEmpty = (value) => {
             loadDownhillFuel([...pastMonths, month]);
             const dfuel = appState.downhillFuel;
             const ox = as.originExtras;
+            const lhm = as.longHaulMap;
             // Board short names → full names (settings/fuelAudit.driverAliases, confirmed by the user): the audit,
             // carry-over and driver summary treat both spellings as one driver. Stored trips are not changed.
             const dal = as.driverAliases;
@@ -2754,9 +2758,9 @@ const formatZeroAsEmpty = (value) => {
             // The trip as the audit sees it (alias + column L fill). The double-downhill check needs the column L reference too.
             const asAudited = (t) => withDownhillFuel(aliasTrip(t), dfuel[t.id]);
             const rv = rateVersions();
-            if (auditCache.trips !== appState.trips || auditCache.std !== rv || auditCache.veh !== appState.vehicles || auditCache.tol !== tol || auditCache.pastKey !== pastKey || auditCache.dfuel !== dfuel || auditCache.ox !== ox || auditCache.dal !== dal) {
+            if (auditCache.trips !== appState.trips || auditCache.std !== rv || auditCache.veh !== appState.vehicles || auditCache.tol !== tol || auditCache.pastKey !== pastKey || auditCache.dfuel !== dfuel || auditCache.ox !== ox || auditCache.lhm !== lhm || auditCache.dal !== dal) {
                 // Each trip is judged by the rate set in force on its date (rate versions, user decision 17 Nov 2026).
-                const ctxFor = makeRateContexts(rv, appState.vehicles, { originExtras: ox });
+                const ctxFor = makeRateContexts(rv, appState.vehicles, { originExtras: ox, longHaulMap: lhm });
                 // Downhill trips without their own liters take the column L fill (downhillFuel); the trip itself is untouched.
                 const run = (trips) => (trips || []).map(t => {
                     const r = auditTrip(asAudited(t), ctxFor(t.date), tol);
@@ -2767,8 +2771,8 @@ const formatZeroAsEmpty = (value) => {
                 let balances = {};
                 if (carryReady) {
                     // Earlier months do not change with the live month — audit them once per (data, rates, vehicles, tolerance).
-                    if (auditPastResults.key !== pastKey || auditPastResults.std !== rv || auditPastResults.veh !== appState.vehicles || auditPastResults.tol !== tol || auditPastResults.dfuel !== dfuel || auditPastResults.ox !== ox || auditPastResults.dal !== dal) {
-                        auditPastResults = { key: pastKey, std: rv, veh: appState.vehicles, tol, dfuel, ox, dal, results: pastMonths.flatMap(m => run(auditPastTrips[m])) };
+                    if (auditPastResults.key !== pastKey || auditPastResults.std !== rv || auditPastResults.veh !== appState.vehicles || auditPastResults.tol !== tol || auditPastResults.dfuel !== dfuel || auditPastResults.ox !== ox || auditPastResults.lhm !== lhm || auditPastResults.dal !== dal) {
+                        auditPastResults = { key: pastKey, std: rv, veh: appState.vehicles, tol, dfuel, ox, lhm, dal, results: pastMonths.flatMap(m => run(auditPastTrips[m])) };
                     }
                     const ordered = [...auditPastResults.results.map(r => ({ ...r })), ...all].sort(tripOrder);
                     reconcileColumnL(ordered, new Set([...pastMonths, month]));
@@ -2778,7 +2782,7 @@ const formatZeroAsEmpty = (value) => {
                     reconcileColumnL(all, new Set([month]));
                     flagDoubleDownhill(all, appState.trips.map(asAudited));
                 }
-                auditCache = { trips: appState.trips, std: rv, veh: appState.vehicles, tol, pastKey, dfuel, ox, dal, all, balances };
+                auditCache = { trips: appState.trips, std: rv, veh: appState.vehicles, tol, pastKey, dfuel, ox, lhm, dal, all, balances };
             }
             const { all, balances } = auditCache;
             const q = (as.search || '').trim().toLowerCase();
@@ -2990,6 +2994,15 @@ const formatZeroAsEmpty = (value) => {
                         </div>
                         <span id="audit-dou-msg" class="text-xs">${as.douMsg || ''}</span>
                     </div>
+                    <div class="border-t border-slate-700 pt-3">
+                        <label for="audit-lhm" class="block text-xs text-gray-400 mb-1">จับคู่ปลายทางงานลงไกล (ชีต "ลงไกล" ในไฟล์อัตราตั้งแต่ 1 ธ.ค. 69 — เติมเพิ่มที่เอกวิทัศน์) · บรรทัดละ 1 คู่: <b class="text-white">คำในชื่อแถวของชีต = คำในปลายทางของเที่ยว, คำ … # หมายเหตุ</b> · ปลายทางที่ไม่อยู่ในรายการ ระบบไม่ให้ลิตรเพิ่ม</label>
+                        <textarea id="audit-lhm" rows="${Math.max(4, String(as.lhmDraft ?? longHaulMapText(as.longHaulMap)).split(/\n/).length + 1)}" class="w-full bg-slate-800 border border-slate-600 rounded-md px-2 py-1 text-white font-mono text-xs">${esc(as.lhmDraft ?? longHaulMapText(as.longHaulMap))}</textarea>
+                        <div class="flex flex-wrap gap-2 mt-1">
+                            <button id="audit-lhm-save" class="bg-primary hover:bg-secondary text-white font-bold py-1 px-3 rounded-lg">บันทึกการจับคู่</button>
+                            ${as.lhmDraft != null ? '<button id="audit-lhm-cancel" class="bg-slate-700 hover:bg-slate-600 text-white py-1 px-3 rounded-lg">ยกเลิกการแก้</button>' : ''}
+                            <span id="audit-lhm-msg" class="self-center text-xs">${as.lhmMsg || ''}</span>
+                        </div>
+                    </div>
                 </div>` : ''}`;
         };
         const rerenderOriginExtras = () => {
@@ -3031,6 +3044,31 @@ const formatZeroAsEmpty = (value) => {
                     as.douMsg = `<span class="text-red-400">บันทึกไม่สำเร็จ: ${esc(err.message)}</span>`;
                 }
                 rerenderOriginExtras();
+            });
+            // ลงไกล map: the typed text is kept in a draft (as.lhmDraft) until saved, so a re-render never loses it.
+            document.getElementById('audit-lhm')?.addEventListener('input', (e) => { as.lhmDraft = e.target.value; as.lhmMsg = ''; });
+            document.getElementById('audit-lhm-cancel')?.addEventListener('click', () => { as.lhmDraft = null; as.lhmMsg = ''; rerenderOriginExtras(); });
+            document.getElementById('audit-lhm-save')?.addEventListener('click', async () => {
+                const { map, errors } = parseLongHaulMapText(document.getElementById('audit-lhm')?.value || '');
+                // A closed pay period judged with ลงไกล rows must not change (same rule as saving a rate set).
+                if (!appState.closedMonthsLoaded) { as.lhmMsg = '<span class="text-red-400">ยังโหลดสถานะปิดงวดไม่ได้ — ลองอีกครั้งในอีกสักครู่</span>'; rerenderOriginExtras(); return; }
+                const hit = longHaulMapClosedHit(rateVersions(), appState.closedMonths);
+                if (hit.length) { as.lhmMsg = `<span class="text-red-400">ยังไม่บันทึก: การจับคู่นี้จะเปลี่ยนผลตรวจของเดือนที่ปิดงวดแล้ว (${esc(hit.map(fmtMonth).join(', '))}) — เปิดงวดก่อน หรือรอทำหลังปิดงวด</span>`; rerenderOriginExtras(); return; }
+                // A line that cannot be read blocks the save (never half-saved).
+                if (errors.length) { as.lhmMsg = `<span class="text-red-400">ยังไม่บันทึก: ${esc(errors.join(' · '))}</span>`; rerenderOriginExtras(); return; }
+                try {
+                    // false = none on purpose (Firebase drops an empty array, which would bring the default back).
+                    await logisticsService.saveAuditSettings({ longHaulMap: map.length ? map : false });
+                    as.longHaulMap = map;
+                    as.lhmDraft = null;
+                    as.lhmMsg = `<span class="text-green-400">✓ บันทึกแล้ว (${map.length} คู่)</span>`;
+                    rerenderOriginExtras();
+                    rerenderAuditContent();
+                } catch (err) {
+                    console.error('Save longHaulMap failed:', err);
+                    as.lhmMsg = `<span class="text-red-400">บันทึกไม่สำเร็จ: ${esc(err.message)}</span>`;
+                    rerenderOriginExtras();
+                }
             });
             document.getElementById('audit-ox-save')?.addEventListener('click', async () => {
                 const raw = readOriginExtrasForm();
@@ -3145,7 +3183,7 @@ const formatZeroAsEmpty = (value) => {
             sheet('อัตรามาตรฐาน',
                 ['ใช้กับเที่ยว', 'ไฟล์อัตรา', 'ชีต', 'แถว', 'ประเภทรถ', 'รุ่น', 'ต้นทาง', 'ปลายทาง', 'ขาขึ้น (ลิตร)', 'รวมขาขึ้น', 'ขาล่องไพศาล', 'ขาล่อง victor', 'เบี้ยขับ', 'ข้อสังเกต'],
                 rateVersionRanges().flatMap(({ v, label }) => v.standards.map(s => [label, v.meta?.fileName || '', s.sheet, s.row, AUDIT_CLASSES[s.cls], s.variant === 'sino' ? 'sino' : '', s.origin, s.destinationLabel,
-                    s.cls === 'PICKUP_EXTRA' ? pickupText(s) : Object.entries(s.up).map(([k, x]) => `${pumpName(k)} ${x}`).join(' + '), s.upTotal, n(s.down), n(s.downVictor), s.allowanceText, (s.flags || []).join(' | ')])),
+                    s.cls === 'PICKUP_EXTRA' || s.cls === 'LONG_HAUL_EXTRA' ? pickupText(s) : Object.entries(s.up).map(([k, x]) => `${pumpName(k)} ${x}`).join(' + '), s.upTotal, n(s.down), n(s.downVictor), s.allowanceText, (s.flags || []).join(' | ')])),
                 [24, 30, 14, 6, 18, 8, 12, 24, 40, 10, 12, 12, 30, 50]);
             return downloadStyledXlsx(`ตรวจการเติมน้ำมัน_${appState.tripsMonth || localDateStr().slice(0, 7)}_คลาดเคลื่อน${tol}ลิตร.xlsx`, sheets);
         };
@@ -3828,13 +3866,13 @@ const formatZeroAsEmpty = (value) => {
         // The old route table is shown only as a reference.
         // The rate set in force on the given date (rate versions); no date → the newest set. Callers pass the date of
         // the form they fill (entry form #form-date, trip edit modal name="date").
-        const rateCtxCache = { std: null, veh: null, ox: null, dou: null, ctxFor: null };
+        const rateCtxCache = { std: null, veh: null, ox: null, lhm: null, dou: null, ctxFor: null };
         const rateCtx = (date) => {
             const as = appState.auditState;
             const rv = rateVersions();
-            if (rateCtxCache.std !== rv || rateCtxCache.veh !== appState.vehicles || rateCtxCache.ox !== as.originExtras || rateCtxCache.dou !== as.downOnUphill) {
-                Object.assign(rateCtxCache, { std: rv, veh: appState.vehicles, ox: as.originExtras, dou: as.downOnUphill,
-                    ctxFor: makeRateContexts(rv, appState.vehicles, { originExtras: as.originExtras, downOnUphill: as.downOnUphill }) });
+            if (rateCtxCache.std !== rv || rateCtxCache.veh !== appState.vehicles || rateCtxCache.ox !== as.originExtras || rateCtxCache.lhm !== as.longHaulMap || rateCtxCache.dou !== as.downOnUphill) {
+                Object.assign(rateCtxCache, { std: rv, veh: appState.vehicles, ox: as.originExtras, lhm: as.longHaulMap, dou: as.downOnUphill,
+                    ctxFor: makeRateContexts(rv, appState.vehicles, { originExtras: as.originExtras, longHaulMap: as.longHaulMap, downOnUphill: as.downOnUphill }) });
             }
             return rateCtxCache.ctxFor(date || '');
         };

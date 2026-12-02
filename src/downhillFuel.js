@@ -5,7 +5,7 @@
 
 import { clean } from './parseUtils.js';
 import { parsePumpText } from './importerTrips.js';
-import { plateKey, PAISAN, CHECKED, markExtraDownhill } from './fuelAudit.js';
+import { plateKey, PAISAN, CHECKED, markExtraDownhill, markLongHaulOnlyDownhill } from './fuelAudit.js';
 export { createAllIfAbsent } from './dbUtils.js';
 
 // "(คิว17.11.69นว.)180ไพศาล" — the bracket names the uphill queue (date dd.mm.yy BE + place); the rest is the fill.
@@ -146,7 +146,13 @@ export function reconcileColumnL(results, loadedMonths) {
             up.flags = [...up.flags, `อาจบันทึกขาล่องซ้ำ: เที่ยวขาล่อง ${r.trip.date} (ช่องคิวรถล่าสุด${byDriver ? ` ทะเบียน ${r.trip.plate}` : ''}) มีการเติมไพศาล ${paisan} ลิตรด้วย`];
             continue;
         }
-        if (!byDriver) markExtraDownhill(r, up);
+        if (byDriver) continue;
+        // Only the ลงไกล pump filled (within or over its limit), the sheet gives this truck a limit, and no baht fill
+        // anywhere: judged by the ลงไกล sheet. Anything else (limit 0 = class not in the sheet / map problem, another
+        // pump, a baht fill) stays a manual check — review 2 Dec 2026.
+        const onlyLongHaul = r.longHaul && r.longHaul.limit > 0 && !r.bahtTotal && Number(r.actual?.[r.longHaul.pump]) > 0
+            && Object.entries(r.actual || {}).every(([k, v]) => k === r.longHaul.pump || !Number(v));
+        if (onlyLongHaul) markLongHaulOnlyDownhill(r, up); else markExtraDownhill(r, up);
     }
     return results;
 }

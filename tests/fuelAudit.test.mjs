@@ -562,5 +562,121 @@ eq('older-queue column-L trip in between does not hide the next real double', [d
     eq('rate diff: class figure change 35 → 40', d2.changed.map(c => c.fields.map(f => `${f.field}:${f.from}->${f.to}`).join(',')), ['class:10W:35->40']);
 }
 
+// Rate file update 1 Dec 2026, sheet "ลงไกล สมุทรสาคร สงคราม เพชรบุรี": downhill extra at เอกวิทัศน์ by delivery area.
+{
+    const { rateDiff, LONG_HAUL_CLASS, DEFAULT_LONG_HAUL_MAP, normalizeLongHaulMap, parseLongHaulMapText, longHaulMapText } = await import('../src/fuelAudit.js');
+    const { reconcileColumnL } = await import('../src/downhillFuel.js');
+    const lhRows = [
+        ['เติมที่ปั๊ม เอกวิทัศน์ นนทบุรี', '', 'ใหม่ ใช้ระบบน้ำมัน (ลิตร) '],
+        ['สถานที่', 'ระยะทาง', '10w / 6w พ่วง', '18w / 10wพ่วง', 'หมายเหตุ'],
+        ['กระทุ่มแบน , สมุทรสาคร , มหาชัย ', 60, 15, 20, 'แวะเก็บงานขากลับ 10w = 100 / 18w = 200'],
+        ['วาไรตี้ฟู้ดส์ บางโทรัด สมุทรสาคร', 100, 25, 30, ''],
+        ['อำเภออัมพวา สมุทรสงคราม', 160, 40, 50, ''],
+        ['บ้านไร่* - ศรีเทพ จ.เพชรบูรณ์', '', '', 100, 'จ่ายค่าน้ำมัน เพิ่ม 18w = 1200'],
+        [],
+        ['* รถเข้าบ้านไร่ เติมปั๊มไพศาล'],
+    ];
+    const sugar = [['ปั๊ม', 'ต้นทาง', 'ปลายทาง', 'ระยะทาง', 'ประเภทรถ', 'จำนวนน้ำมัน', 'ประเภทรถ', 'จำนวนน้ำมัน'], ['จิตตมาศ', 'พุทธมณฑล(กทม) - เกษตรไทยตาคลี', 'กทม - นครปฐม - สมุทรปราการ', 420, '10w', 100, '18w', 140]];
+    const parsed = parseRateSheet({ 'ลงไกล': { rows: lhRows, startRow: 1 }, 'ตีเปล่าไปขึ้นน้ำตาล': sugar });
+    const lh = parsed.standards.filter(s => s.cls === LONG_HAUL_CLASS);
+    eq('ลงไกล: 4 rows, sugar sheet still skipped', [lh.length, parsed.skippedSheets], [4, ['ตีเปล่าไปขึ้นน้ำตาล']]);
+    eq('ลงไกล: 10w / 6w พ่วง → 10W + 6W_BOX, 18w / 10wพ่วง → 18W, pump เอกวิทัศน์, Excel row', [lh[0].classLiters, lh[0].pump, lh[0].row, lh[0].flags], [{ '10W': 15, '6W_BOX': 15, '18W': 20 }, 'ekawitat_nonthaburi', 4, []]);
+    eq('ลงไกล: "*" row flagged with the footnote, never applied; missing 10w flagged', [lh[3].starred, lh[3].flags.some(f => f.includes('รถเข้าบ้านไร่ เติมปั๊มไพศาล')), lh[3].flags.some(f => f.includes('ไม่มีจำนวนลิตร'))], [true, true, true]);
+
+    const v = [{ registrationNumber: '70-1818', vehicleType: '18W', driveType: 'รถบริษัท' }, { registrationNumber: '70-1010', vehicleType: '10W', driveType: 'รถบริษัท' },
+        { registrationNumber: '70-6060', vehicleType: '6W', driveType: 'รถบริษัท' }, { registrationNumber: '70-6161', vehicleType: '6ล้อพ่วงตู้', driveType: 'รถบริษัท' }];
+    const downRates = [{ cls: '18W', origin: 'กรุงเทพ', destination: 'พิษณุโลก', variant: 'standard', up: {}, down: 180, downVictor: 190, flags: [] },
+        { cls: '10W', origin: 'กรุงเทพ', destination: 'พิษณุโลก', variant: 'standard', up: {}, down: 120, downVictor: 120, flags: [] },
+        { cls: '6W', origin: 'กรุงเทพ', destination: 'พิษณุโลก', variant: 'standard', up: {}, down: 80, downVictor: 80, flags: [] },
+        { cls: '6W_BOX', origin: 'กรุงเทพ', destination: 'พิษณุโลก', variant: 'standard', up: {}, down: 120, downVictor: 120, flags: [] }];
+    const ctxNew = buildAuditContext([...downRates, ...lh], v);
+    const ctxOld = buildAuditContext(downRates, v);
+    const dn = (ctx, plate, dest, L, extra = {}) => auditTrip({ direction: 'ขาล่อง', plate, origin: 'เกษตรไทย(ตาคลี)', destination: dest, date: '2026-12-02', gasStationsLiters: L, ...extra }, ctx);
+    const r1 = dn(ctxNew, '70-1818', 'วาไรตี้(สมุทรสาคร)', { daopaisan_nakhonsawan: 180, ekawitat_nonthaburi: 30 });
+    eq('ลงไกล: พ่วง วาไรตี้ ไพศาล 180 + เอกวิทัศน์ 30 → ok, expected 210, no off-pump flag',
+        [r1.status, r1.diff, r1.expectedTotal, r1.flags.some(f => f.startsWith('เติมปั๊มอื่นแทนไพศาล')), r1.flags.some(f => f.startsWith('งานลงไกล:') && f.includes('30'))], ['ok', 0, 210, false, true]);
+    const r1old = dn(ctxOld, '70-1818', 'วาไรตี้(สมุทรสาคร)', { daopaisan_nakhonsawan: 180, ekawitat_nonthaburi: 30 });
+    eq('ลงไกล: rate set without the sheet (before 1 Dec) unchanged → over 30 + off-pump', [r1old.status, r1old.diff, r1old.flags.some(f => f.startsWith('เติมปั๊มอื่นแทนไพศาล'))], ['over', 30, true]);
+    eq('ลงไกล: over the limit (40 vs 30) → over 10', [dn(ctxNew, '70-1818', 'วาไรตี้(สมุทรสาคร)', { daopaisan_nakhonsawan: 180, ekawitat_nonthaburi: 40 }).status, dn(ctxNew, '70-1818', 'วาไรตี้(สมุทรสาคร)', { daopaisan_nakhonsawan: 180, ekawitat_nonthaburi: 40 }).diff], ['over', 10]);
+    const r0 = dn(ctxNew, '70-1818', 'วาไรตี้(สมุทรสาคร)', { daopaisan_nakhonsawan: 180 });
+    eq('ลงไกล: an allowance — not filling it is ok, no note', [r0.status, r0.flags.length], ['ok', 0]);
+    const rT = dn(ctxNew, '70-1818', 'ฐิตินันท์(สมุทรสาคร)', { daopaisan_nakhonsawan: 180, ekawitat_nonthaburi: 30 });
+    eq('ลงไกล: ฐิตินันท์ → วาไรตี้ row 30 (user decision) with the note', [rT.status, rT.flags.some(f => f.includes('ตามที่เติมจริง'))], ['ok', true]);
+    eq('ลงไกล: typo "ฐิตินัน(สมุทรสาคร)" also matched', dn(ctxNew, '70-1818', 'ฐิตินัน(สมุทรสาคร)', { daopaisan_nakhonsawan: 180, ekawitat_nonthaburi: 30 }).status, 'ok');
+    eq('ลงไกล: หยั่นหว่อหยุ่น(มหาชัย) 18W 20 / 10W 15 / 6W_BOX 15', [
+        dn(ctxNew, '70-1818', 'หยั่นหว่อหยุ่น(มหาชัย)', { daopaisan_nakhonsawan: 180, ekawitat_nonthaburi: 20 }).status,
+        dn(ctxNew, '70-1010', 'หยั่นหว่อหยุ่น(มหาชัย)', { daopaisan_nakhonsawan: 120, ekawitat_nonthaburi: 20 }).diff,
+        dn(ctxNew, '70-6161', 'หยั่นหว่อหยุ่น(มหาชัย)', { daopaisan_nakhonsawan: 120, ekawitat_nonthaburi: 15 }).status], ['ok', 5, 'ok']);
+    const r6 = dn(ctxNew, '70-6060', 'วาไรตี้(สมุทรสาคร)', { daopaisan_nakhonsawan: 80, ekawitat_nonthaburi: 20 });
+    eq('ลงไกล: 6 ล้อ (not in the sheet) → 0 + note, fill counted as another pump', [r6.status, r6.diff, r6.flags.some(f => f.includes('ไม่มีลิตรของหกล้อ'))], ['over', 20, true]);
+    const rU = dn(ctxNew, '70-1818', 'สยามรุ่งเรืองฟู้ดส์(สมุทรสาคร)', { daopaisan_nakhonsawan: 180, ekawitat_nonthaburi: 20 });
+    eq('ลงไกล: unmapped destination → no allowance + "ไม่อยู่ในรายการจับคู่" note', [rU.status, rU.diff, rU.flags.some(f => f.includes('ไม่อยู่ในรายการจับคู่งานลงไกล'))], ['over', 20, true]);
+    eq('ลงไกล: น้ำพริกฉั่วฮะเส็ง is not in the default map', DEFAULT_LONG_HAUL_MAP.some(e => e.keywords.some(k => 'น้ำพริกฉั่วฮะเส็ง'.includes(k))), false);
+    const unkV = dn(ctxNew, '99-9999', 'วาไรตี้(สมุทรสาคร)', { daopaisan_nakhonsawan: 180, ekawitat_nonthaburi: 30 });
+    eq('ลงไกล: unknown plate → no rate (class unknown), never an allowance', unkV.status, 'no-rate');
+    // ambiguous: two entries with different liters for this class; a place naming no row; a "*" row
+    const amb = buildAuditContext([...downRates, ...lh], v, { longHaulMap: [{ place: 'วาไรตี้', keywords: ['วาไรตี้'] }, { place: 'อัมพวา', keywords: ['สมุทรสาคร'] }] });
+    const rA = dn(amb, '70-1818', 'วาไรตี้(สมุทรสาคร)', { daopaisan_nakhonsawan: 180, ekawitat_nonthaburi: 30 });
+    eq('ลงไกล: two map entries with different liters → 0 + note', [rA.diff, rA.flags.some(f => f.includes('หลายแถวในรายการจับคู่'))], [30, true]);
+    // Codex round 1: different rows with EQUAL liters are still ambiguous; a contradicting duplicate area is not picked;
+    // a "*" outside the place cell still blocks the row.
+    const eqL = buildAuditContext([...downRates, ...lh, { ...lh[1], destinationLabel: 'ที่อื่น สมุทรสาคร', variant: 'x2', row: 98 }], v, { longHaulMap: [{ place: 'วาไรตี้', keywords: ['วาไรตี้'] }, { place: 'ที่อื่น', keywords: ['สมุทรสาคร'] }] });
+    eq('codex: two rows with equal liters → still ambiguous (0 + note)', dn(eqL, '70-1818', 'วาไรตี้(สมุทรสาคร)', { daopaisan_nakhonsawan: 180, ekawitat_nonthaburi: 30 }).diff, 30);
+    const dupP = parseRateSheet({ 'ลงไกล': [...lhRows.slice(0, 4), ['วาไรตี้ฟู้ดส์ บางโทรัด สมุทรสาคร', 100, 25, 40, '']] }).standards;
+    const rDupL = dn(buildAuditContext([...downRates, ...dupP], v), '70-1818', 'วาไรตี้(สมุทรสาคร)', { daopaisan_nakhonsawan: 180, ekawitat_nonthaburi: 30 });
+    eq('codex: same area twice with different liters → 0 + note (not the first row)', [rDupL.diff, rDupL.flags.some(f => f.includes('ตรงกับหลายแถวในชีต'))], [30, true]);
+    const exact = parseRateSheet({ 'ลงไกล': [...lhRows.slice(0, 4), ['วาไรตี้ฟู้ดส์ บางโทรัด สมุทรสาคร', 100, 25, 30, '']] }).standards;
+    eq('codex: an exact repeat row is used once', dn(buildAuditContext([...downRates, ...exact], v), '70-1818', 'วาไรตี้(สมุทรสาคร)', { daopaisan_nakhonsawan: 180, ekawitat_nonthaburi: 30 }).status, 'ok');
+    const starCell = parseRateSheet({ 'ลงไกล': [...lhRows.slice(0, 3), ['วาไรตี้ฟู้ดส์ บางโทรัด สมุทรสาคร', '100*', 25, 30, '']] }).standards.find(s => s.destinationLabel.startsWith('วาไรตี้'));
+    eq('codex: "*" in another cell marks the row starred', starCell.starred, true);
+    const same = buildAuditContext([...downRates, ...lh], v, { longHaulMap: [{ place: 'วาไรตี้', keywords: ['วาไรตี้'] }, { place: 'วาไรตี้', keywords: ['สมุทรสาคร'] }] });
+    eq('ลงไกล: two entries pointing at the same row are fine', dn(same, '70-1818', 'วาไรตี้(สมุทรสาคร)', { daopaisan_nakhonsawan: 180, ekawitat_nonthaburi: 30 }).status, 'ok');
+    const star = buildAuditContext([...downRates, ...lh], v, { longHaulMap: [{ place: 'ศรีเทพ', keywords: ['ศรีเทพ'] }] });
+    const rS = dn(star, '70-1818', 'ศรีเทพ', { daopaisan_nakhonsawan: 180, ekawitat_nonthaburi: 100 });
+    eq('ลงไกล: the "*" row is never applied (ไม่พบแถว note, fill not allowed)', [rS.diff, rS.flags.some(f => f.includes('ไม่พบแถว "ศรีเทพ"'))], [100, true]);
+    const wide = buildAuditContext([...downRates, ...lh], v, { longHaulMap: [{ place: 'สมุทร', keywords: ['วาไรตี้'] }] });
+    eq('ลงไกล: a place word matching several rows → 0 + note', dn(wide, '70-1818', 'วาไรตี้(สมุทรสาคร)', { daopaisan_nakhonsawan: 180, ekawitat_nonthaburi: 30 }).flags.some(f => f.includes('ตรงกับหลายแถวในชีต')), true);
+    const none = buildAuditContext([...downRates, ...lh], v, { longHaulMap: false });
+    eq('ลงไกล: map saved empty (false) → nothing mapped', dn(none, '70-1818', 'วาไรตี้(สมุทรสาคร)', { daopaisan_nakhonsawan: 180, ekawitat_nonthaburi: 30 }).diff, 30);
+    const up = auditTrip({ direction: 'ขาขึ้น', plate: '70-1818', origin: 'กรุงเทพ', destination: 'พิษณุโลก', date: '2026-12-02', gasStationsLiters: { daopaisan_nakhonsawan: 180, ekawitat_nonthaburi: 30 } }, ctxNew);
+    eq('ลงไกล: uphill trips are not given the allowance', up.flags.some(f => f.startsWith('งานลงไกล')), false);
+    // Column L names the uphill queue that already holds the downhill ไพศาล: เอกวิทัศน์ only → judged by the sheet.
+    const upR = { leg: undefined, downhillRecorded: true, downActual: 180, trip: { date: '2026-12-01', plate: '70-1818', driver: 'ก' }, flags: [] };
+    const colL = (L) => dn(ctxNew, '70-1818', 'วาไรตี้(สมุทรสาคร)', L, { driver: 'ก', fuelFrom: 'colL', fuelRef: { date: '2026-12-01' } });
+    const c1 = colL({ ekawitat_nonthaburi: 30 }), c2 = colL({ ekawitat_nonthaburi: 35 }), c3 = colL({ ekawitat_nonthaburi: 30, nissan_singburi: 40 });
+    reconcileColumnL([upR, c1, c2, c3], new Set(['2026-12']));
+    eq('ลงไกล + column L: เอกวิทัศน์ 30 only → ok (not "ตรวจเอง")', [c1.status, c1.expectedTotal, c1.flags.some(f => f.startsWith('ไพศาลขาล่องบันทึกไว้ที่เที่ยวขาขึ้น'))], ['ok', 30, true]);
+    eq('ลงไกล + column L: เอกวิทัศน์ 35 only → over 5', [c2.status, c2.diff], ['over', 5]);
+    eq('ลงไกล + column L: another pump too → still manual', c3.status, 'manual');
+    // Claude review (2 Dec 2026): limit 0 (6 ล้อ not in the sheet) or a baht fill → still a manual check, never "over"/"ok".
+    const c6 = dn(ctxNew, '70-6060', 'วาไรตี้(สมุทรสาคร)', { ekawitat_nonthaburi: 20 }, { driver: 'ข', fuelFrom: 'colL', fuelRef: { date: '2026-12-01' } });
+    const cB = colL({ ekawitat_nonthaburi: 30 }); cB.bahtTotal = 500; cB.baht = { nissan_singburi: 500 };
+    const up6 = { downhillRecorded: true, downActual: 80, trip: { date: '2026-12-01', plate: '70-6060', driver: 'ข' }, flags: [] };
+    reconcileColumnL([upR, up6, c6, cB], new Set(['2026-12']));
+    eq('review: column L + limit 0 → manual (not over)', c6.status, 'manual');
+    eq('review: column L + a baht fill at another pump → manual (not ok)', cB.status, 'manual');
+    // Codex round 2: an ambiguous map (limit 0) on a column-L trip with only the long-haul fill stays manual.
+    const cA = dn(amb, '70-1818', 'วาไรตี้(สมุทรสาคร)', { ekawitat_nonthaburi: 20 }, { driver: 'ก', fuelFrom: 'colL', fuelRef: { date: '2026-12-01' } });
+    reconcileColumnL([{ ...upR, flags: [] }, cA], new Set(['2026-12']));
+    eq('codex r2: column L + ambiguous map (limit 0) → manual', [cA.longHaul.limit, cA.status], [0, 'manual']);
+    const ctxRb = buildAuditContext([...downRates, ...lh, { ...lh[0], destinationLabel: 'เมืองสมุทรสงคราม  ,  ไทยแทนราชบุรี', variant: 'rb', row: 99, classLiters: { '10W': 35, '6W_BOX': 35, '18W': 40 } }], v);
+    const abc = dn(ctxRb, '70-1818', 'ABC(ราชบุรี)', { daopaisan_nakhonsawan: 180, ekawitat_nonthaburi: 40 });
+    eq('review: "ราชบุรี" alone is not a keyword (loose match), วีอาร์(ราชบุรี) / ไทยแทน are', [abc.diff, abc.flags.some(f => f.includes('ไม่อยู่ในรายการจับคู่')),
+        dn(ctxRb, '70-1818', 'วีอาร์ 2 (ราชบุรี)', { daopaisan_nakhonsawan: 180, ekawitat_nonthaburi: 40 }).status,
+        dn(ctxRb, '70-1818', 'ไทยแทน(ราชบุรี)', { daopaisan_nakhonsawan: 180, ekawitat_nonthaburi: 40 }).status], [40, true, 'ok', 'ok']);
+    const { periodsHit } = { periodsHit: (await import('../src/periods.js')).longHaulMapClosedHit };
+    eq('review: closed months re-judged by a map change = from the first set with ลงไกล rows',
+        [periodsHit([{ effectiveFrom: '2026-12-01', standards: lh }, { effectiveFrom: '', standards: downRates }], { '2026-11': {}, '2026-12': {}, '2027-01': {} }),
+         periodsHit([{ effectiveFrom: '', standards: downRates }], { '2026-12': {} })], [['2026-12', '2027-01'], []]);
+    const second = parseRateSheet({ 'ลงไกล': [...lhRows, ['สถานที่', 'ระยะทาง', '10w / 6w พ่วง', '18w / 10wพ่วง'], ['ที่อื่น', 1, 2, 3]] });
+    eq('review: a second table in the sheet → warning, not silently dropped', [second.standards.length, second.warnings.some(w => w.includes('ตารางที่สอง'))], [4, true]);
+    // settings text editor
+    const { map, errors } = parseLongHaulMapText('วาไรตี้ = วาไรตี้, ฐิตินัน # ตามที่เติมจริง\n\nผิดรูปแบบ\nอัมพวา = ');
+    eq('ลงไกล map text: read + bad lines reported', [map, errors.length], [[{ place: 'วาไรตี้', keywords: ['วาไรตี้', 'ฐิตินัน'], note: 'ตามที่เติมจริง' }], 2]);
+    eq('ลงไกล map text: default round-trips', parseLongHaulMapText(longHaulMapText(DEFAULT_LONG_HAUL_MAP)).map, normalizeLongHaulMap(DEFAULT_LONG_HAUL_MAP));
+    const d = rateDiff(downRates, [...downRates, ...lh]);
+    eq('ลงไกล: import preview lists the rows as added', [d.added.length, d.added[0].label, d.added[0].now['class:18W']], [4, 'เติมเพิ่มงานลงไกล กระทุ่มแบน , สมุทรสาคร , มหาชัย (เอกวิทัศน์ (นนทบุรี))', 20]);
+}
+
 console.log(fail ? `FAILED ${fail}` : 'ALL PASS');
 process.exit(fail ? 1 : 0);
