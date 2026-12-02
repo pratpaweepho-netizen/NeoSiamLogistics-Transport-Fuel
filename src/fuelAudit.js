@@ -19,6 +19,7 @@ export const AUDIT_CLASSES = {
     '6W_BOX': 'หกล้อ isuzu + หางตู้',
     'KPP_DROP': 'ถอดหางที่กำแพงเพชร',
     'EMPTY_TRAILER_KPP': 'ลากหางเปล่าไปตัดที่กำแพงเพชร',
+    'PICKUP_EXTRA': 'เติมเพิ่มที่จุดรับของ',
 };
 // The sheet's written rule "พ่วง ลากหางเปล่า ไปตัดไว้ที่ กำแพง … สิบล้อ + เพิ่ม N ลิตร" (no data row) is kept as one
 // pseudo-row of this class with extraLiters = N.
@@ -113,7 +114,8 @@ export function parseRateSheet(sheets) {
         const startRow = Array.isArray(value) ? 0 : (value?.startRow || 0);
         if (!(rows || []).some(r => (r || []).some(c => clean(c) === TOTAL_UP_HEADER))) {
             const drop = parseTrailerDropSheet(sheet, rows, startRow);
-            if (drop.length) standards.push(...drop); else skippedSheets.push(sheet);
+            const pickup = drop.length ? [] : parsePickupSheet(sheet, rows, startRow);
+            if (drop.length) standards.push(...drop); else if (pickup.length) standards.push(...pickup); else skippedSheets.push(sheet);
             continue;
         }
         let cls = null, header = null, lastOrigin = '';
@@ -184,7 +186,7 @@ export function parseRateSheet(sheets) {
     for (const s of standards) (byKey[standardKey(s)] ||= []).push(s);
     for (const list of Object.values(byKey)) {
         if (list.length < 2) continue;
-        const sig = (s) => JSON.stringify([s.up, s.down, s.downVictor, s.upTotal, s.extraLiters || 0, (s.parts || []).map(p => [p.part, p.destination, p.liters, p.allowance])]);
+        const sig = (s) => JSON.stringify([s.up, s.down, s.downVictor, s.upTotal, s.extraLiters || 0, (s.parts || []).map(p => [p.part, p.destination, p.liters, p.allowance]), s.classLiters || {}]);
         const same = list.every(s => sig(s) === sig(list[0]));
         list.forEach((s, n) => {
             s.flags.push(same ? 'แถวซ้ำ (ค่าเท่ากัน)' : `ขัดกับแถว ${list.filter(o => o !== s).map(o => `${o.sheet} แถว ${o.row}`).join(', ')}`);
@@ -282,6 +284,7 @@ export function ratesMissingFrom(current, incoming) {
 // added / changed (with old → new for every figure) / removed / unchanged, matched by standardKey. Shown in the
 // import preview so "เชียงใหม่ จิตตมาศ 255 → 265" is seen before saving.
 const rateLabel = (s) => (s.cls === EMPTY_KPP_CLASS ? `กฎ${AUDIT_CLASSES[EMPTY_KPP_CLASS]} +${s.extraLiters} ลิตร`
+    : s.cls === 'PICKUP_EXTRA' ? `${AUDIT_CLASSES.PICKUP_EXTRA} ${s.destinationLabel} (${pumpThai(s.pump)})`
     : `${AUDIT_CLASSES[s.cls] || s.cls} ${s.origin ? `${s.origin} → ` : ''}${s.destinationLabel || s.destination}${s.variant === 'sino' ? ' (sino)' : ''}`);
 const rateFigures = (s) => {
     const f = {};
@@ -290,6 +293,7 @@ const rateFigures = (s) => {
     if (Number(s.downVictor) && Number(s.downVictor) !== Number(s.down)) f.downVictor = Number(s.downVictor);
     if (Number(s.extraLiters)) f.extraLiters = Number(s.extraLiters);
     for (const p of s.parts || []) f[`part:${p.part}:${p.destination}`] = Number(p.liters) || 0;
+    for (const [cls, v] of Object.entries(s.classLiters || {})) f[`class:${cls}`] = Number(v) || 0;
     if (clean(s.allowanceText)) f.allowanceText = clean(s.allowanceText);
     return f;
 };
@@ -343,6 +347,80 @@ function parseTrailerDropSheet(sheet, rows, startRow) {
         const head = s.parts.find(p => p.part === 'แม่');
         if (old[s.destination] != null && old[s.destination] !== head.liters) s.flags.push(`ตารางเก่าในชีตเดียวกันให้ แม่→${head.destination} ${old[s.destination]} ลิตร แต่ตารางปัจจุบัน ${head.liters} ลิตร`);
     }
+    return out;
+}
+
+// Sheet "เก็บสหพัฒน์" (rate file update 1 Dec 2026): liters a truck may add at a pickup pump, by truck class —
+//   ปลายทาง | ปั๊มคาลเท็กซ์ เต็กย้ง เครือสหพัฒน์          ← pump header (merged over the class columns)
+//           | 6 ล้อ | 10ล้อ | 18ล้อ                      ← class header
+//           | (จำนวนลิตร) …
+//   เก็บสหพัฒน์ | 25 | 35 | 53                           ← one row per pickup
+// Each data row becomes one rate of class PICKUP_CLASS: { pump, destinationLabel: the pickup, classLiters }.
+// Which trips may use the pump stays in settings/fuelAudit.originExtras (keywords); a row's liters apply only to trips
+// whose origin names the row's pickup ("เก็บสหพัฒน์" → origin containing "สหพัฒน์") — see pickupLimitFor.
+export const PICKUP_CLASS = 'PICKUP_EXTRA';
+const PICKUP_PUMPS = [['เต็กย้ง', 'tekyong_chonburi']];
+// "6 ล้อ" / "10ล้อ" / "18 ล้อ" → class. A label with more words ("6 ล้อพ่วง", "10ล้อพ่วง") is not guessed.
+const PICKUP_CLASS_OF = { '6': '6W', '10': '10W', '18': '18W' };
+const pickupClassOf = (label) => { const m = clean(label).replace(/\s+/g, '').match(/^(6|10|18)ล้อ$/); return m ? PICKUP_CLASS_OF[m[1]] : null; };
+// Liters typed as a number or as text ("53", "53.0"); anything else → NaN.
+const literValue = (v) => (typeof v === 'number' ? v : /^\d+(\.\d+)?$/.test(clean(v)) ? Number(clean(v)) : NaN);
+// The place a pickup row names, for matching trip origins: "เก็บสหพัฒน์" → "สหพัฒน์" (spaces removed).
+const pickupPlace = (label) => clean(label).replace(/\s+/g, '').replace(/^(เก็บ|รับของ|รับ)/, '');
+function parsePickupSheet(sheet, rows, startRow) {
+    const out = [];
+    const isHeaderRow = (r) => (r || []).some(x => pickupClassOf(x) || PICKUP_PUMPS.some(([frag]) => clean(x).includes(frag)) || clean(x) === 'ปลายทาง');
+    rows.forEach((r, i) => {
+        (r || []).forEach((cell, c) => {
+            const pumpOf = (x) => PICKUP_PUMPS.find(([frag]) => clean(x).includes(frag))?.[1];
+            const pump = pumpOf(cell);
+            if (!pump) return;
+            // The same pump name repeated in the next cells (header typed per cell instead of merged) is one header:
+            // only its first cell starts a table.
+            if (c > 0 && pumpOf(r[c - 1]) === pump) return;
+            // Class header: the next row that names a class at or right of the pump column.
+            let hr = -1;
+            for (let k = i + 1; k < Math.min(rows.length, i + 4) && hr < 0; k++) if ((rows[k] || []).some((x, j) => j >= c && pickupClassOf(x))) hr = k;
+            if (hr < 0) return;
+            // This pump's columns: from the pump header to just before the next filled cell of the pump header row
+            // (the header is merged over its class columns; a second pump header to the right starts another table).
+            let end = Infinity; // the pump row may be shorter than the class row (trailing empty cells)
+            for (let j = c + 1; j < (r || []).length; j++) if (clean(r[j]) !== '' && pumpOf(r[j]) !== pump) { end = j; break; }
+            const cols = [];
+            (rows[hr] || []).forEach((x, j) => { if (j >= c && j < end && pickupClassOf(x)) cols.push({ j, cls: pickupClassOf(x), label: clean(x) }); });
+            const unknown = (rows[hr] || []).map(clean).filter((x, j) => j >= c && j < end && x && !pickupClassOf(x));
+            let started = false;
+            for (let k = hr + 1; k < rows.length; k++) {
+                // The block ends at the first blank row or the next table header after its data (notes / other tables
+                // below are never read with this block's columns).
+                const blank = !(rows[k] || []).some(x => clean(x) !== '');
+                if (started && (blank || isHeaderRow(rows[k]))) break;
+                const label = clean(rows[k]?.[c - 1] ?? '') || clean(rows[k]?.[0] ?? '');
+                const nums = cols.map(col => rows[k]?.[col.j]);
+                // Skip blanks and the "(จำนวนลิตร)" units row. Any other filled row is a data row — also when its
+                // cells are 0, "-" or unreadable (imported with flags, never dropped silently).
+                if (!label || nums.every(v => clean(v) === '' || /^\(.*\)$/.test(clean(v)))) continue;
+                started = true;
+                const classLiters = {}, flags = [];
+                cols.forEach((col, n) => {
+                    const raw = clean(nums[n]);
+                    const v = literValue(nums[n]);
+                    if (isFinite(v) && v >= 0) {
+                        if (!Number.isInteger(v)) flags.push(`${col.label} ${v} ลิตร ไม่เป็นจำนวนเต็ม (สูตรไม่ได้ปัดเศษ?) — ตรวจในไฟล์`);
+                        classLiters[col.cls] = v; // 0 = the sheet says no extra for this class
+                    } else flags.push(raw ? `${col.label} อ่านจำนวนลิตรไม่ออก ("${raw}")` : `${col.label} ไม่มีจำนวนลิตร`);
+                });
+                if (!Object.keys(classLiters).length) flags.push('ไม่มีจำนวนลิตรที่อ่านได้ — แถวนี้ไม่ใช้ตรวจ');
+                if (unknown.length) flags.push(`หัวคอลัมน์ที่อ่านประเภทรถไม่ออก: ${unknown.join(', ')} — ไม่ได้นำเข้า`);
+                if (!pickupPlace(label)) flags.push('อ่านชื่อจุดรับของไม่ออก — แถวนี้ไม่ใช้ตรวจ');
+                out.push({
+                    cls: PICKUP_CLASS, origin: '', destination: '', destinationLabel: label, variant: label.replace(/\s+/g, ''),
+                    pump, classLiters, up: {}, upTotal: 0, down: 0, downVictor: 0, allowanceText: '', allowance: 0, distance: '',
+                    sheet, row: startRow + k + 1, flags,
+                });
+            }
+        });
+    });
     return out;
 }
 
@@ -512,23 +590,62 @@ export function matchOriginExtras(origin, rules) {
     if (!o || !rules?.length) return [];
     return rules.filter(r => r.keywords.some(k => o.includes(squash(k))) && !r.exclude.some(x => o.includes(squash(x))));
 }
+// The limit of a matched rule for a truck class. When the rate set in force has a pickup sheet row for the rule's pump
+// ("เก็บสหพัฒน์": 6 ล้อ 25 / 10 ล้อ 35 / 18 ล้อ 53, rate file of 1 Dec 2026) that row decides, per class; a class the
+// sheet does not list gets 0 (never guessed from another class). Rate sets without that sheet (before 1 Dec 2026)
+// keep the settings limit — user decision 2 Dec 2026: older periods are not touched.
+// The sheet row is the one whose pickup the trip's origin names ("เก็บสหพัฒน์" ↔ origin "สหพัฒน์ ศรีราชา"); a pickup the
+// sheet does not name (e.g. น้ำพริกฉั่วฮะเส็ง, also in the default rule) keeps the settings limit — not guessed.
+// Returns { limit, source, unknownClass } — source: the sheet row, or null for the settings limit.
+export function pickupLimitFor(rule, cls, ctx, origin = '') {
+    const o = clean(origin).replace(/\s+/g, '');
+    const rows = (ctx?.pickupLimits?.[rule.pump] || []).filter(s => o && o.includes(pickupPlace(s.destinationLabel)));
+    if (!rows.length) return { limit: rule.maxLiters, source: null };
+    // Several rows name this origin: the most specific place (longest name) wins; rows tied on that with different
+    // liters contradict each other → 0 + a note (never one picked for the checker).
+    const best = Math.max(...rows.map(s => pickupPlace(s.destinationLabel).length));
+    const top = rows.filter(s => pickupPlace(s.destinationLabel).length === best);
+    const row = top[0];
+    if (!cls) return { limit: 0, source: row, unknownClass: true };
+    // Only this truck class's figure matters (Codex round 2): rows differing in another class are not a conflict here.
+    const valOf = (s) => (s.classLiters && cls in s.classLiters ? Number(s.classLiters[cls]) : null);
+    if (top.some(s => valOf(s) !== valOf(row))) return { limit: 0, source: row, conflict: top };
+    const v = Number(row.classLiters?.[cls]);
+    return { limit: v > 0 ? v : 0, source: row };
+}
+const pickupLimitText = (rule, cls, lim) => (lim.source
+    ? (lim.conflict
+        ? `ชีต "${lim.source.sheet}" มีหลายแถวตรงกับต้นทางนี้แต่ลิตรไม่เท่ากัน (แถว ${lim.conflict.map(s => s.row).join(', ')}) — เติม${pumpThai(rule.pump)}นับเป็นเกิน ตรวจในไฟล์`
+        : lim.unknownClass
+        ? `ไม่รู้ประเภทรถ (ทะเบียนไม่อยู่ในหน้าทะเบียนรถ) จึงใช้ลิตรตามชีต "${lim.source.sheet}" ไม่ได้ — เติม${pumpThai(rule.pump)}นับเป็นเกิน`
+        : lim.limit > 0
+        ? `${pumpThai(rule.pump)} ได้เพิ่มไม่เกิน ${lim.limit} ลิตร (${AUDIT_CLASSES[cls] || cls} ตามชีต "${lim.source.sheet}")`
+        : `ชีต "${lim.source.sheet}" ไม่มีลิตรของ${AUDIT_CLASSES[cls] || 'รถประเภทนี้'} — เติม${pumpThai(rule.pump)}นับเป็นเกิน (ถ้าควรได้ ให้ทีมเพิ่มลิตรในชีต)`)
+    : `${pumpThai(rule.pump)} ได้เพิ่มไม่เกิน ${rule.maxLiters} ลิตร`);
 // Liters allowed on top of the standard at each rule's pump: what was filled there BEYOND the standard for that
-// pump, capped at the rule's limit (so a pump already in the route rate is never counted twice).
-function originAllowances(trip, actual, ctx, standardUp = {}) {
+// pump, capped at the rule's limit for the truck class (so a pump already in the route rate is never counted twice).
+// A rule whose class limit is 0 is still returned when something was filled there, so the reason can be shown.
+function originAllowances(trip, actual, ctx, standardUp = {}, cls = '') {
     if (clean(trip.direction) !== 'ขาขึ้น') return [];
     const out = [];
     for (const rule of matchOriginExtras(trip.origin, ctx.originExtras)) {
         const beyond = Math.max(0, (Number(actual[rule.pump]) || 0) - (Number(standardUp[rule.pump]) || 0));
-        const allow = Math.min(beyond, rule.maxLiters);
-        if (allow > 0) out.push({ rule, allow });
+        const lim = pickupLimitFor(rule, cls, ctx, trip.origin);
+        const allow = Math.min(beyond, lim.limit);
+        if (allow > 0 || (beyond > 0 && lim.source)) out.push({ rule, allow, limit: lim.limit, text: pickupLimitText(rule, cls, lim) });
     }
     return out;
 }
 
 export function buildAuditContext(standards, vehicles, opts = {}) {
-    const std = {}, drop = {};
+    const std = {}, drop = {}, pickupLimits = {};
     let emptyKpp = null;
     for (const s of standards || []) {
+        // Pickup rows by pump; a row with no liters at all or no readable place is never used.
+        if (s.cls === PICKUP_CLASS) {
+            if (s.pump && !s.duplicateOf && pickupPlace(s.destinationLabel) && Object.keys(s.classLiters || {}).length) (pickupLimits[s.pump] ||= []).push(s);
+            continue;
+        }
         if (s.cls === DROP_CLASS) { if (s.destination && !s.duplicateOf) drop[s.destination] = s; continue; }
         if (s.cls === EMPTY_KPP_CLASS) { if (!emptyKpp && Number(s.extraLiters) > 0) emptyKpp = s; continue; }
         if (!s.duplicateOf && s.destination) std[standardKey(s)] = s;
@@ -554,7 +671,7 @@ export function buildAuditContext(standards, vehicles, opts = {}) {
         const victorRows = rows.filter(s => s.downVictor && s.downVictor !== s.down);
         downDefault[cls] = { down, downVictor: victorRows.length ? modeOf(victorRows, 'downVictor') : down };
     }
-    return { std, drop, emptyKpp, vehFull, vehHead, destinations, downDefault, originExtras: normalizeOriginExtras(opts.originExtras),
+    return { std, drop, emptyKpp, pickupLimits, vehFull, vehHead, destinations, downDefault, originExtras: normalizeOriginExtras(opts.originExtras),
         downOnUphill: new Set(normalizeDestinationList(opts.downOnUphill === undefined ? DEFAULT_DOWN_ON_UPHILL : opts.downOnUphill)) };
 }
 
@@ -678,9 +795,9 @@ function auditTripAs(trip, ctx, tolerance, forcedVehicle, headMode = '', expectO
         const paisan = Number(actual[PAISAN]) || 0;
         const paisanNote = paisan ? ` · ในยอดนี้มีปั๊มไพศาล ${paisan} ลิตร ซึ่งอาจเป็นการเติมขาล่อง` : '';
         // The drop table has no pump split, so the whole fill at a rule's pump (up to the limit) is allowed on top.
-        const extras = originAllowances(trip, actual, ctx);
+        const extras = originAllowances(trip, actual, ctx, {}, vc.cls);
         const extra = extras.reduce((a, x) => a + x.allow, 0);
-        const extraNote = extras.map(x => ` · ${x.rule.label || 'เติมเพิ่มตามต้นทาง'}: ${pumpThai(x.rule.pump)} ได้เพิ่ม ${x.allow} ลิตร`).join('');
+        const extraNote = extras.map(x => ` · ${x.rule.label || 'เติมเพิ่มตามต้นทาง'}: ${x.text} (นับ ${x.allow})`).join('');
         const allowed = d ? d.upTotal + extra : 0;
         const reason = d
             ? `เที่ยวถอดหางที่กำแพงเพชร — อัตราพิเศษ ${d.parts.map(p => `${p.part}→${p.destination} ${p.liters}`).join(' + ')} = ${d.upTotal} ลิตร (ไม่ระบุปั๊ม ไม่รวมขาล่อง)${extraNote} · เติมจริงรวม ${actualTotal} ลิตร (ต่าง ${actualTotal - allowed > 0 ? '+' : ''}${actualTotal - allowed})${paisanNote}`
@@ -738,9 +855,10 @@ function auditTripAs(trip, ctx, tolerance, forcedVehicle, headMode = '', expectO
     // Extra fill allowed by pickup place (settings, e.g. "รับของชลบุรี: เต็กย้ง ได้ไม่เกิน 53 ลิตร" from the company's
     // old fuel base — the official sheet has no ชลบุรี origin). An ALLOWANCE, not a requirement: what was filled at
     // that pump counts as expected up to the limit, so not filling it is not "under" and an overfill still shows.
-    for (const { rule, allow } of originAllowances(trip, actual, ctx, s.up)) {
-        expected[rule.pump] = (expected[rule.pump] || 0) + allow;
-        base.flags.push(`${rule.label || 'เติมเพิ่มตามต้นทาง'}: ${pumpThai(rule.pump)} ได้เพิ่มไม่เกิน ${rule.maxLiters} ลิตร (นับ ${allow})`);
+    // The truck that picked up is the whole vehicle (vc.cls), also when its trailer is dropped later on the way.
+    for (const { rule, allow, text } of originAllowances(trip, actual, ctx, s.up, vc.cls)) {
+        if (allow > 0) expected[rule.pump] = (expected[rule.pump] || 0) + allow;
+        base.flags.push(`${rule.label || 'เติมเพิ่มตามต้นทาง'}: ${text} (นับ ${allow})`);
     }
     // Empty trailer left at กพ.: "+N ลิตร" on top of the head's rate, pump not named in the sheet → an allowance of up
     // to N liters over the standard, first at the other uphill pumps, then at ไพศาล (after its downhill share).
@@ -925,6 +1043,9 @@ export function suggestFill(q, ctx) {
     const downOnUp = !!down && ctx.downOnUphill?.has(r.destination);
     for (const f of r.flags) if (!f.startsWith('ขาล่องไพศาล') && !f.startsWith('อัตราแถวนี้มีข้อสังเกต')) notes.push(f);
     return { ok: true, cls: r.cls, rateCls: r.rateCls || r.cls, model: r.model, origin: r.origin, destination: r.destination, up, down, downOnUp,
-        fillUp: up, fillWithDown, fill: downOnUp ? fillWithDown : up, extras: matchOriginExtras(q.origin, ctx.originExtras),
+        // Each matched rule with its limit for this truck class (the pickup sheet of the rate set in force wins).
+        fillUp: up, fillWithDown, fill: downOnUp ? fillWithDown : up,
+        // r.cls = the class the audit used (a solo head that drops its trailer is judged as its head+trailer pair).
+        extras: matchOriginExtras(q.origin, ctx.originExtras).map(x => { const lim = pickupLimitFor(x, r.cls, ctx, q.origin); return { ...x, maxLiters: lim.limit, text: pickupLimitText(x, r.cls, lim) }; }),
         notes, rateFlags: r.standard?.flags || [], sheet: r.standard?.sheet || '', row: r.standard?.row || '' };
 }

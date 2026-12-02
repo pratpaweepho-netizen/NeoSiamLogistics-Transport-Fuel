@@ -525,7 +525,11 @@ const formatZeroAsEmpty = (value) => {
         const pumpName = (key) => GAS_STATION_FRIENDLY_NAMES[key] || key;
         const fmtPumps = (obj) => Object.entries(obj || {}).filter(([, v]) => Number(v)).map(([k, v]) => `${esc(pumpName(k))} ${Number(v).toLocaleString()}`).join(' + ') || '-';
         // A rate's uphill liters; trailer-drop rates have parts (แม่/ลูก) and a total but no pump.
-        const fmtRateUp = (s) => s.extraLiters
+        // Pickup-pump rows (sheet "เก็บสหพัฒน์"): liters by truck class, as plain text (also used in the Excel export).
+        const pickupText = (s) => `${pumpName(s.pump)} ได้เพิ่มไม่เกิน ${Object.entries(s.classLiters || {}).map(([c, v]) => `${AUDIT_CLASSES[c] || c} ${Number(v).toLocaleString()}`).join(' / ') || '-'} ลิตร`;
+        const fmtRateUp = (s) => s.cls === 'PICKUP_EXTRA'
+            ? `${esc(pickupText(s))} <span class="text-xs text-gray-400">(จุดรับของตามกฎ "เติมเพิ่มตามต้นทาง")</span>`
+            : s.extraLiters
             ? `อัตราสิบล้อ + เพิ่มไม่เกิน ${Number(s.extraLiters)} ลิตร <span class="text-xs text-gray-400">(${esc(s.ruleText)})</span>`
             : s.parts?.length
             ? `${s.parts.map(p => `${esc(p.part)}→${esc(p.destination)} ${Number(p.liters).toLocaleString()}`).join(' + ')} = ${Number(s.upTotal).toLocaleString()} (ไม่ระบุปั๊ม)`
@@ -533,7 +537,7 @@ const formatZeroAsEmpty = (value) => {
 
         // What the new file changes vs the set in the system (rateDiff): changed figures old → new, new routes.
         const rateFieldLabel = (f) => f.startsWith('up:') ? `ขาขึ้น ${pumpName(f.slice(3))}` : f === 'down' ? 'ขาล่องไพศาล' : f === 'downVictor' ? 'ขาล่อง victor'
-            : f === 'extraLiters' ? 'ลิตรเพิ่ม' : f === 'allowanceText' ? 'ช่องเบี้ยขับ' : f.startsWith('part:') ? `ถอดหาง ${f.split(':').slice(1).join(' → ')}` : f;
+            : f === 'extraLiters' ? 'ลิตรเพิ่ม' : f === 'allowanceText' ? 'ช่องเบี้ยขับ' : f.startsWith('part:') ? `ถอดหาง ${f.split(':').slice(1).join(' → ')}` : f.startsWith('class:') ? `ลิตรเพิ่ม${AUDIT_CLASSES[f.slice(6)] || f.slice(6)}` : f;
         const renderRateDiff = (d) => {
             if (d.isFirst) return '';
             if (!d.added.length && !d.changed.length && !d.removed.length) return '<p class="mb-3 text-sm text-gray-300">ตัวเลขในไฟล์นี้เหมือนฉบับในระบบทุกเส้นทาง</p>';
@@ -2970,6 +2974,7 @@ const formatZeroAsEmpty = (value) => {
                 ${as.showOriginExtras ? `
                 <div class="mt-2 bg-slate-800/60 border border-slate-700 rounded-lg p-3 space-y-3 text-sm">
                     <p class="text-gray-400">เที่ยวขาขึ้นที่ต้นทางมีคำที่กำหนด เติมปั๊มนี้ได้<b class="text-white">เพิ่มจากอัตรา ไม่เกิน</b> จำนวนลิตรที่ตั้ง (ไม่เติมก็ไม่นับว่าขาด) · ใช้ร่วมกันทุกคน · ผลตรวจเปลี่ยนเมื่อกด "บันทึกกฎ" แล้วเท่านั้น</p>
+                    <p class="text-gray-400">ถ้าไฟล์อัตราที่ใช้กับเที่ยวนั้นมีชีตลิตรแยกประเภทรถของปั๊มเดียวกัน (เช่นชีต "เก็บสหพัฒน์" ในไฟล์ 1 ธ.ค. 69) ระบบใช้<b class="text-white">ลิตรตามประเภทรถจากชีต</b>แทนช่อง "ได้เพิ่มไม่เกิน" — ช่องนี้ใช้กับช่วงที่ไฟล์อัตรายังไม่มีชีตนั้น</p>
                     ${draft.map(row).join('') || '<p class="text-gray-500">ยังไม่มีกฎ</p>'}
                     <div class="flex flex-wrap gap-2">
                         <button id="audit-ox-add" class="bg-slate-600 hover:bg-slate-500 text-white font-bold py-1 px-3 rounded-lg">+ เพิ่มกฎ</button>
@@ -3140,7 +3145,7 @@ const formatZeroAsEmpty = (value) => {
             sheet('อัตรามาตรฐาน',
                 ['ใช้กับเที่ยว', 'ไฟล์อัตรา', 'ชีต', 'แถว', 'ประเภทรถ', 'รุ่น', 'ต้นทาง', 'ปลายทาง', 'ขาขึ้น (ลิตร)', 'รวมขาขึ้น', 'ขาล่องไพศาล', 'ขาล่อง victor', 'เบี้ยขับ', 'ข้อสังเกต'],
                 rateVersionRanges().flatMap(({ v, label }) => v.standards.map(s => [label, v.meta?.fileName || '', s.sheet, s.row, AUDIT_CLASSES[s.cls], s.variant === 'sino' ? 'sino' : '', s.origin, s.destinationLabel,
-                    Object.entries(s.up).map(([k, x]) => `${pumpName(k)} ${x}`).join(' + '), s.upTotal, n(s.down), n(s.downVictor), s.allowanceText, (s.flags || []).join(' | ')])),
+                    s.cls === 'PICKUP_EXTRA' ? pickupText(s) : Object.entries(s.up).map(([k, x]) => `${pumpName(k)} ${x}`).join(' + '), s.upTotal, n(s.down), n(s.downVictor), s.allowanceText, (s.flags || []).join(' | ')])),
                 [24, 30, 14, 6, 18, 8, 12, 24, 40, 10, 12, 12, 30, 50]);
             return downloadStyledXlsx(`ตรวจการเติมน้ำมัน_${appState.tripsMonth || localDateStr().slice(0, 7)}_คลาดเคลื่อน${tol}ลิตร.xlsx`, sheets);
         };
@@ -3892,7 +3897,7 @@ const formatZeroAsEmpty = (value) => {
                     ${sug.downOnly ? '' : `<p class="text-xs text-gray-400 mt-1">ขาขึ้น</p>${pumps(sug.up) || '<p class="text-sm text-gray-500">ไม่มี</p>'}`}
                     ${sug.down ? `<p class="text-xs text-gray-400 mt-1">ขาล่อง</p>${row(`${pname('daopaisan_nakhonsawan')}:`, `${Number(sug.down).toLocaleString()}${victor}`)}
                     <label class="flex items-center gap-2 text-xs text-gray-300"><input type="checkbox" id="vlookup-incl-down" class="w-4 h-4" ${include ? 'checked' : ''}> ${sug.downOnly ? 'เติมไพศาลขาล่องในเที่ยวนี้' : 'รวมขาล่องไพศาลในเที่ยวนี้'} <span class="text-gray-500">(${sug.downOnly ? 'ติ๊กเมื่อขาขึ้นยังไม่ได้บันทึกไว้' : sug.downOnUp ? 'เส้นนี้ปกติบันทึกรวม' : 'เส้นนี้ปกติบันทึกในเที่ยวขาล่อง'})</span></label>` : ''}
-                    ${sug.extras.map(x => `<p class="text-xs text-sky-300">${esc(x.label || 'เติมเพิ่มตามต้นทาง')}: ${pname(x.pump)} ได้เพิ่มไม่เกิน ${Number(x.maxLiters)} ลิตร</p>`).join('')}
+                    ${sug.extras.map(x => `<p class="text-xs ${x.maxLiters > 0 ? 'text-sky-300' : 'text-amber-300'}">${esc(x.label || 'เติมเพิ่มตามต้นทาง')}: ${esc(x.text || `${pname(x.pump)} ได้เพิ่มไม่เกิน ${Number(x.maxLiters)} ลิตร`)}</p>`).join('')}
                     ${notes}
                     ${(sug.rateFlags || []).length ? `<p class="text-xs text-amber-300">อัตราแถวนี้มีข้อสังเกต: ${sug.rateFlags.map(esc).join('; ')}</p>` : ''}
                     <button type="button" data-action="apply-route" class="w-full mt-4 bg-success hover:bg-green-600 text-white font-bold py-2 px-4 rounded-lg shadow-md transition">ใช้ค่าจากตารางอัตรา</button>

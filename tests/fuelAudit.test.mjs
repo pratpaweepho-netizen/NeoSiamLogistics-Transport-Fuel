@@ -448,5 +448,119 @@ eq('older-queue column-L trip in between does not hide the next real double', [d
     eq('rate diff: first upload / identical file', [rateDiff([], after).isFirst, rateDiff(after, after).changed.length], [true, 0]);
 }
 
+// Rate file update 1 Dec 2026, sheet "เก็บสหพัฒน์": เต็กย้ง limit by truck class (6 ล้อ 25 / 10 ล้อ 35 / 18 ล้อ 53).
+// User 2 Dec 2026: the new file applies from 1 Dec 2026 only; older periods keep the settings limit (53 for all).
+{
+    const { PICKUP_CLASS, rateDiff, suggestFill: sf } = await import('../src/fuelAudit.js');
+    // Same shape as the real sheet: used range starts at column B (SheetJS rows start there), units row under the classes.
+    const pickupRows = [
+        ['ปลายทาง', 'ปั๊มคาลเท็กซ์ เต็กย้ง เครือสหพัฒน์', '', ''],
+        ['', '6 ล้อ', '10ล้อ', '18ล้อ'],
+        ['', '(จำนวนลิตร)', '(จำนวนลิตร)', '(จำนวนลิตร)'],
+        ['เก็บสหพัฒน์', 25, 35, 53],
+    ];
+    const parsed = parseRateSheet({ 'เหนือ': sheet, 'เก็บสหพัฒน์': { rows: pickupRows, startRow: 2 } });
+    const pk = parsed.standards.filter(s => s.cls === PICKUP_CLASS);
+    eq('pickup sheet parsed (not skipped): pump, class liters, Excel row', [pk.length, pk[0]?.pump, pk[0]?.classLiters, pk[0]?.row, pk[0]?.flags, parsed.skippedSheets],
+        [1, 'tekyong_chonburi', { '6W': 25, '10W': 35, '18W': 53 }, 6, [], []]);
+    eq('pickup row adds no destination / downhill default', [parsed.standards.length, pk[0]?.destination, pk[0]?.down], [standards.length + 1, '', 0]);
+    const odd = parseRateSheet({ p: [['ปลายทาง', 'ปั๊มเต็กย้ง', '', '', ''], ['', '6 ล้อ', '10ล้อ', '18ล้อ', '6 ล้อพ่วง'], ['เก็บสหพัฒน์', 90.47619, '', 53, 30]] }).standards[0];
+    eq('pickup: unrounded liters, empty cell and an unknown class header are flagged, not guessed',
+        [odd.classLiters, odd.flags.length, odd.flags.some(f => f.includes('ไม่เป็นจำนวนเต็ม')), odd.flags.some(f => f.includes('10ล้อ ไม่มีจำนวนลิตร')), odd.flags.some(f => f.includes('6 ล้อพ่วง'))],
+        [{ '6W': 90.47619, '18W': 53 }, 3, true, true, true]);
+    eq('a sheet without a pickup pump is still skipped', parseRateSheet({ 'ไนน์สตาร์ ระยอง': [['เติมที่ ปั๊ม นิสสัน สิงห์บุรี']] }).skippedSheets, ['ไนน์สตาร์ ระยอง']);
+
+    const veh = [
+        { registrationNumber: '70-1010', vehicleType: '10W', driveType: 'รถบริษัท' },
+        { registrationNumber: '70-1818', vehicleType: '18W', driveType: 'รถบริษัท' },
+        { registrationNumber: '70-0606', vehicleType: '6ล้อพ่วงตู้', driveType: 'รถบริษัท' },
+    ];
+    const withSheet = buildAuditContext([...nswStd, ...pk], veh, { originExtras: DEFAULT_ORIGIN_EXTRAS });
+    const run = (ctx, plate, L, origin = 'สหพัฒน์') => auditTrip({ direction: 'ขาขึ้น', origin, plate, destination: 'กำแพงเพชร', gasStationsLiters: L }, ctx);
+    const r10 = run(withSheet, '70-1010', { jittamas_bangpain: 50, daopaisan_nakhonsawan: 120, tekyong_chonburi: 53 });
+    eq('sheet in force: 10 ล้อ เต็กย้ง 53 → over +18 (limit 35)', [r10.status, r10.diff, r10.flags.some(f => f.includes('ไม่เกิน 35 ลิตร') && f.includes('เก็บสหพัฒน์'))], ['over', 18, true]);
+    eq('sheet in force: 10 ล้อ เต็กย้ง 35 → ok', run(withSheet, '70-1010', { jittamas_bangpain: 50, daopaisan_nakhonsawan: 120, tekyong_chonburi: 35 }).status, 'ok');
+    eq('sheet in force: 18 ล้อ เต็กย้ง 53 → ok', run(withSheet, '70-1818', { jittamas_bangpain: 80, daopaisan_nakhonsawan: 180, tekyong_chonburi: 53 }).status, 'ok');
+    eq('sheet in force: pickup still an allowance (no เต็กย้ง → ok)', run(withSheet, '70-1010', { jittamas_bangpain: 50, daopaisan_nakhonsawan: 120 }).status, 'ok');
+    eq('sheet in force: non-matching origin gets nothing', run(withSheet, '70-1818', { jittamas_bangpain: 80, daopaisan_nakhonsawan: 180, tekyong_chonburi: 53 }, 'HiQ').status, 'over');
+    // A class the sheet does not list (หกล้อ isuzu + หางตู้) → 0, with the reason shown — never another class's figure.
+    const ctxBox = buildAuditContext([{ cls: '6W_BOX', origin: 'กรุงเทพ', destination: 'กำแพงเพชร', variant: 'standard', up: { jittamas_bangpain: 60 }, down: 0, downVictor: 0, flags: [] }, ...pk], veh, { originExtras: DEFAULT_ORIGIN_EXTRAS });
+    const rBox = run(ctxBox, '70-0606', { jittamas_bangpain: 60, tekyong_chonburi: 25 });
+    eq('class not in the sheet → no allowance + reason', [rBox.status, rBox.diff, rBox.flags.some(f => f.includes('ไม่มีลิตรของหกล้อ isuzu + หางตู้'))], ['over', 25, true]);
+
+    // Rate versions: before 1 Dec 2026 the set has no pickup sheet → the settings limit 53 for every class.
+    const ctxForDate = makeRateContexts([{ effectiveFrom: '2026-11-13', standards: nswStd }, { effectiveFrom: '2026-12-01', standards: [...nswStd, ...pk] }], veh, { originExtras: DEFAULT_ORIGIN_EXTRAS });
+    const L10 = { jittamas_bangpain: 50, daopaisan_nakhonsawan: 120, tekyong_chonburi: 53 };
+    const nov = run(ctxForDate('2026-11-30'), '70-1010', L10), dec = run(ctxForDate('2026-12-01'), '70-1010', L10);
+    eq('10 ล้อ เต็กย้ง 53: 30 Nov (old set) ok · 1 Dec (new set) over +18', [nov.status, dec.status, dec.diff], ['ok', 'over', 18]);
+
+    // KPP trailer drop beyond กพ. (manual): the class limit is what is taken off the diff.
+    const kppVeh = [{ registrationNumber: '70-1818', vehicleType: '18W', driveType: 'รถบริษัท' }];
+    const kppTrip = { direction: 'ขาขึ้น', origin: 'สหพัฒน์', plate: '70-1818', destination: 'แม่สอด', jobDetail: 'ตัดลูก กพ', gasStationsLiters: { jittamas_bangpain: 210, tekyong_chonburi: 53 } };
+    const kpp18 = auditTrip(kppTrip, buildAuditContext([...standards, ...dropStd, ...pk], kppVeh, { originExtras: DEFAULT_ORIGIN_EXTRAS }));
+    const kppNone = auditTrip(kppTrip, buildAuditContext([...standards, ...dropStd], kppVeh));
+    eq('KPP drop: 18 ล้อ class limit 53 counted, note names the sheet', [kpp18.status, kpp18.expectedTotal - kppNone.expectedTotal, kpp18.reason.includes('ไม่เกิน 53 ลิตร (พ่วง ตามชีต')], ['manual', 53, true]);
+
+    // Entry form card: the limit shown follows the truck class.
+    const sug = sf({ plate: '70-1010', vehicleType: '10W', origin: 'สหพัฒน์', destination: 'กำแพงเพชร', direction: 'ขาขึ้น' }, withSheet);
+    eq('entry form: 10 ล้อ sees 35 from the sheet', [sug.ok, sug.extras.map(x => x.maxLiters)], [true, [35]]);
+    const sugOld = sf({ plate: '70-1010', vehicleType: '10W', origin: 'สหพัฒน์', destination: 'กำแพงเพชร', direction: 'ขาขึ้น' }, buildAuditContext(nswStd, veh, { originExtras: DEFAULT_ORIGIN_EXTRAS }));
+    eq('entry form: without the sheet the settings limit 53', sugOld.extras.map(x => x.maxLiters), [53]);
+
+    // Review fixes (2 Dec 2026, Claude high review):
+    // 1) liters typed as text are read; a row without any liters is never used (would allow 0 for every class).
+    const txt = parseRateSheet({ p: [['ปลายทาง', 'ปั๊มเต็กย้ง', '', ''], ['', '6 ล้อ', '10ล้อ', '18ล้อ'], ['เก็บสหพัฒน์', '25', '35', '53']] }).standards[0];
+    eq('review: text liters read', [txt?.classLiters, txt?.flags], [{ '6W': 25, '10W': 35, '18W': 53 }, []]);
+    const emptyRow = { ...pk[0], classLiters: {} };
+    eq('review: a pickup row with no liters is not used (settings limit stays)', run(buildAuditContext([...nswStd, emptyRow], veh, { originExtras: DEFAULT_ORIGIN_EXTRAS }), '70-1818', { jittamas_bangpain: 80, daopaisan_nakhonsawan: 180, tekyong_chonburi: 53 }).status, 'ok');
+    // 2) the block ends at a blank row / next header: a second table or notes below are not read as more rows.
+    const two = parseRateSheet({ p: [['ปลายทาง', 'ปั๊มเต็กย้ง', '', ''], ['', '6 ล้อ', '10ล้อ', '18ล้อ'], ['เก็บสหพัฒน์', 25, 35, 53], [], ['1. หมายเหตุ', 5, 5, 5],
+        ['ปลายทาง', 'ปั๊มอื่น', '', ''], ['', '6 ล้อ', '10ล้อ', '18ล้อ'], ['เก็บที่อื่น', 10, 20, 30]] }).standards;
+    eq('review: block stops at the blank row', two.map(s => s.destinationLabel), ['เก็บสหพัฒน์']);
+    // 3) the sheet's liters apply only to the pickup it names; น้ำพริกฉั่วฮะเส็ง (also in the default rule) keeps 53.
+    const nam = run(withSheet, '70-1010', { jittamas_bangpain: 50, daopaisan_nakhonsawan: 120, tekyong_chonburi: 53 }, 'น้ำพริกฉั่วฮะเส็ง');
+    eq('review: pickup not named in the sheet keeps the settings limit 53', [nam.status, nam.flags.some(f => f.includes('ไม่เกิน 53 ลิตร') && !f.includes('ตามชีต'))], ['ok', true]);
+    eq('review: "สหพัฒน์ ศรีราชา" matches the sheet row (spaces ignored)', run(withSheet, '70-1010', L10, 'สหพัฒน์ ศรีราชา').diff, 18);
+    // 4) entry form card uses the class the audit uses (solo head + trailer dropped at นว → judged as the pair).
+    const vehPair = [{ registrationNumber: '70-1010', vehicleType: '10W', driveType: 'รถบริษัท' }, { registrationNumber: '70-1010-2020', vehicleType: '18W', driveType: 'รถบริษัท' }];
+    const ctxPair = buildAuditContext([...nswStd, ...pk], vehPair, { originExtras: DEFAULT_ORIGIN_EXTRAS });
+    const sp = sf({ plate: '70-1010', vehicleType: '10W', origin: 'สหพัฒน์', destination: 'กำแพงเพชร', direction: 'ขาขึ้น', jobDetail: 'ตัดลูกนว.' }, ctxPair);
+    eq('review: entry form limit = audit class (pair 18W → 53)', [sp.cls, sp.extras.map(x => x.maxLiters)], ['18W', [53]]);
+    // 5) unknown vehicle on a KPP drop beyond กพ.: the note says the class is unknown, not that the sheet lacks it.
+    const unk = auditTrip({ ...kppTrip, plate: '99-9999' }, buildAuditContext([...standards, ...dropStd, ...pk], kppVeh, { originExtras: DEFAULT_ORIGIN_EXTRAS }));
+    eq('review: unknown vehicle → "ไม่รู้ประเภทรถ" note', unk.reason.includes('ไม่รู้ประเภทรถ'), true);
+
+    // Codex round 1 (2 Dec 2026):
+    // P2 a second pump table to the right in the same header row is not read into the เต็กย้ง row.
+    const side = parseRateSheet({ p: [['ปลายทาง', 'ปั๊มเต็กย้ง', '', '', 'ปั๊มอื่น', '', ''], ['', '6 ล้อ', '10ล้อ', '18ล้อ', '6 ล้อ', '10ล้อ', '18ล้อ'], ['เก็บสหพัฒน์', 25, 35, 53, 1, 2, 3]] }).standards;
+    eq('codex: only the columns under the เต็กย้ง header', side.map(s => s.classLiters), [{ '6W': 25, '10W': 35, '18W': 53 }]);
+    // P2 a row of 0 / "-" is imported (0 = no extra), not dropped back to the settings 53.
+    const zero = parseRateSheet({ p: [['ปลายทาง', 'ปั๊มเต็กย้ง', '', ''], ['', '6 ล้อ', '10ล้อ', '18ล้อ'], ['', '(จำนวนลิตร)', '(จำนวนลิตร)', '(จำนวนลิตร)'], ['เก็บสหพัฒน์', 0, '-', 53]] }).standards[0];
+    eq('codex: 0 kept, "-" flagged, units row skipped', [zero?.classLiters, zero?.flags.some(f => f.includes('อ่านจำนวนลิตรไม่ออก ("-")')), zero?.row], [{ '6W': 0, '18W': 53 }, true, 4]);
+    const allZero = { ...pk[0], classLiters: { '6W': 0, '10W': 0, '18W': 0 } };
+    eq('codex: all-0 row in force → 10 ล้อ เต็กย้ง 35 is over (not the settings 53)', run(buildAuditContext([...nswStd, allZero], veh, { originExtras: DEFAULT_ORIGIN_EXTRAS }), '70-1010', { jittamas_bangpain: 50, daopaisan_nakhonsawan: 120, tekyong_chonburi: 35 }).diff, 35);
+    // P2 several rows match one origin: the most specific place wins; a tie with different liters → note, 0.
+    const sri = { ...pk[0], destinationLabel: 'เก็บสหพัฒน์ ศรีราชา', variant: 'x', row: 7, classLiters: { '6W': 20, '10W': 30, '18W': 40 } };
+    const ctxTwo = buildAuditContext([...nswStd, ...pk, sri], veh, { originExtras: DEFAULT_ORIGIN_EXTRAS });
+    eq('codex: "สหพัฒน์ ศรีราชา" uses the ศรีราชา row (30), plain "สหพัฒน์" the general row (35)',
+        [run(ctxTwo, '70-1010', L10, 'สหพัฒน์ ศรีราชา').diff, run(ctxTwo, '70-1010', L10, 'สหพัฒน์').diff], [23, 18]);
+    const dup = { ...pk[0], variant: 'y', row: 8, classLiters: { '6W': 25, '10W': 40, '18W': 53 } };
+    const rDup = run(buildAuditContext([...nswStd, ...pk, dup], veh, { originExtras: DEFAULT_ORIGIN_EXTRAS }), '70-1010', L10);
+    eq('codex: two rows for the same place with different liters → no allowance + note', [rDup.diff, rDup.flags.some(f => f.includes('หลายแถวตรงกับต้นทางนี้'))], [53, true]);
+
+    // Codex round 2: rows tied on the place that differ only in ANOTHER class are not a conflict for this truck.
+    const dup6 = { ...pk[0], variant: 'z', row: 9, classLiters: { '6W': 30, '10W': 35, '18W': 53 } };
+    const ctxDup6 = buildAuditContext([...nswStd, ...pk, dup6], veh, { originExtras: DEFAULT_ORIGIN_EXTRAS });
+    eq('codex r2: 10 ล้อ unaffected by a 6 ล้อ difference (limit 35 → over +18)', run(ctxDup6, '70-1010', L10).diff, 18);
+    // Codex round 3: a pump header typed in every cell (not merged) is still one table with all its classes.
+    const rep = parseRateSheet({ p: [['ปลายทาง', 'ปั๊มเต็กย้ง', 'ปั๊มเต็กย้ง', 'ปั๊มเต็กย้ง'], ['', '6 ล้อ', '10ล้อ', '18ล้อ'], ['เก็บสหพัฒน์', 25, 35, 53]] }).standards;
+    eq('codex r3: repeated pump header → one row with all classes', rep.map(s => s.classLiters), [{ '6W': 25, '10W': 35, '18W': 53 }]);
+    // Import preview diff: the new sheet shows as added, a changed class figure as old → new.
+    const d1 = rateDiff(nswStd, [...nswStd, ...pk]);
+    eq('rate diff: pickup row added with its class liters', [d1.added.map(a => a.label), d1.added[0]?.now], [['เติมเพิ่มที่จุดรับของ เก็บสหพัฒน์ (เต็กย้งทวีโชค (ชลบุรี))'], { 'class:6W': 25, 'class:10W': 35, 'class:18W': 53 }]);
+    const d2 = rateDiff([...nswStd, ...pk], [...nswStd, { ...pk[0], classLiters: { ...pk[0].classLiters, '10W': 40 } }]);
+    eq('rate diff: class figure change 35 → 40', d2.changed.map(c => c.fields.map(f => `${f.field}:${f.from}->${f.to}`).join(',')), ['class:10W:35->40']);
+}
+
 console.log(fail ? `FAILED ${fail}` : 'ALL PASS');
 process.exit(fail ? 1 : 0);
